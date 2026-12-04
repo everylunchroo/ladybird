@@ -1825,22 +1825,11 @@ void Heap::stabilize_for_walk()
     auto* self = this;
     auto heaps = m_group ? m_group->heaps({}) : ReadonlySpan<Heap*> { &self, 1 };
 
-    // finish_pending_incremental_sweep() leaves the sweep of a heap under a deferral pending, so waiting for it would
-    // never end.
-    auto has_sweep_to_finish = [](Heap const* heap) {
-        return heap->is_incremental_sweep_active() && !heap->is_gc_deferred();
-    };
-
     // An in-progress incremental sweep would leave parts of the heap as freelist
     // entries while the conservative scan in gather_roots() can still pick up
     // not-yet-swept (but unreachable) cells whose internal pointers lead to
     // those freelist entries. Drain the sweep so we operate on a stable heap.
-    while (any_of(heaps, has_sweep_to_finish)) {
-        // Finishing a sweep destroys cells, and a destructor that allocates in another heap of the group can start a
-        // collection there, which leaves that heap with a sweep to finish.
-        for (auto* heap : heaps)
-            heap->finish_pending_incremental_sweep();
-    }
+    finish_pending_incremental_sweeps(heaps);
 
     // NB: Give back the unused local cells before gather_roots(). Their allocated bits are set while
     //     they are out, so the conservative scan could mistake a pointer into one for a live cell.
@@ -2778,6 +2767,22 @@ void Heap::finish_pending_incremental_sweep()
             break;
         }
         ++blocks_swept;
+    }
+}
+
+void Heap::finish_pending_incremental_sweeps(ReadonlySpan<Heap* const> heaps)
+{
+    // finish_pending_incremental_sweep() leaves the sweep of a heap under a deferral pending, so waiting for it would
+    // never end.
+    auto has_sweep_to_finish = [](Heap const* heap) {
+        return heap->is_incremental_sweep_active() && !heap->is_gc_deferred();
+    };
+
+    while (any_of(heaps, has_sweep_to_finish)) {
+        // Finishing a sweep destroys cells, and a destructor that allocates in another heap of the group can start a
+        // collection there, which leaves that heap with a sweep to finish.
+        for (auto* heap : heaps)
+            heap->finish_pending_incremental_sweep();
     }
 }
 
