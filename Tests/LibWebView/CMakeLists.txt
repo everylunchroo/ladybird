@@ -234,6 +234,7 @@ if (NOT WIN32)
         TestKeyEventDocuments.cpp
         TestLinkHoverStatus.cpp
         TestLocalFileNavigation.cpp
+        TestLostDocumentHosting.cpp
         TestMessagesToUnloadedPage.cpp
         TestNavigationDownloads.cpp
         TestNavigationFetch.cpp
