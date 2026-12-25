@@ -16,7 +16,6 @@ use libweb_rust::dom::node::NodeCell;
 use super::ui_event::{UIEvent, UIEventData, UIEventInit};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::relevant_window_proxy;
@@ -64,11 +63,7 @@ impl FocusEvent {
 
     // https://w3c.github.io/uievents/#dom-focusevent-relatedtarget
     pub(crate) fn related_target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
-        Ok(self.event().related_target().map(|target| {
-            // SAFETY: The event keeps its related target alive, an EventTarget, which is a
-            //         Bindings::Wrappable.
-            unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target.cast())) }
-        }))
+        Ok(self.event().related_target_attribute(cx))
     }
 }
 

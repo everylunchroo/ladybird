@@ -33,10 +33,11 @@ use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
+use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::window_proxy::{
-    WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_for, window_proxy_object_if_created,
+    WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_core, window_proxy_for, window_proxy_object_if_created,
 };
 
 /// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
@@ -1540,8 +1541,17 @@ pub(crate) fn to_cpp_interface(
 ) -> ThrowCompletionOr<CppInterface> {
     // 1. If V implements I, then return the IDL interface type value that represents a reference to that platform
     //    object.
-    if value.is_object() && implements_cpp_interface(value.as_object(), interface_name) {
-        return Ok(CppInterface(value.as_object()));
+    if value.is_object() {
+        let object = value.as_object();
+        if implements_cpp_interface(object, interface_name) {
+            return Ok(CppInterface(object));
+        }
+        // NB: Scripts see a Window as its WindowProxy, whose class implements no interface.
+        if let Some(window) = window_of_window_proxy_object(vm, object)
+            && implements_cpp_interface(window, interface_name)
+        {
+            return Ok(CppInterface(window));
+        }
     }
     // 2. Throw a TypeError.
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
@@ -1572,6 +1582,16 @@ pub(crate) fn window_proxy_from_object(object: Gc<Object>) -> Option<CppInterfac
     host_class_of(&object)
         .is_some_and(|host_class| core::ptr::eq(host_class, &raw const WINDOW_PROXY_CLASS))
         .then_some(CppInterface(object))
+}
+
+/// The wrapper of the Window behind the object, if the object is a WindowProxy. A Window that another process hosts has
+/// no wrapper here.
+fn window_of_window_proxy_object(vm: &Vm, object: Gc<Object>) -> Option<Gc<Object>> {
+    let window_proxy = window_proxy_from_object(object)?;
+    let window = window_proxy_core(&window_proxy).window()?;
+    let realm = vm.current_realm().expect("a conversion runs in a realm");
+    // SAFETY: LibWeb returns a live Window, which is a Bindings::Wrappable, and the realm is one of LibWeb.
+    Some(unsafe { wrap_wrappable_in_realm(vm, realm, window.cast()) })
 }
 
 /// A WindowProxy converted from a JS value, https://webidl.spec.whatwg.org/#js-interface
