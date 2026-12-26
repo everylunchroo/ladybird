@@ -19,6 +19,11 @@ rem Clang 23 warns about set-but-unused globals, which upstream's Clang 22 CI do
 rem -Werror. CL is prepended to every clang-cl command line.
 if not defined CL set "CL=-Wno-error=unused-but-set-global"
 
+rem Visual Studio points VCPKG_ROOT at its own vcpkg. When a plain ninja call makes CMake run again, that value
+rem switches the build to the other vcpkg, which deletes the CMake cache and rebuilds every dependency with another
+rem compiler. This is the value that Meta\ladybird.py sets for the Release preset.
+for %%i in ("%~dp0..") do set "VCPKG_ROOT=%%~fi\Build\vcpkg-release"
+
 cd /d "%~dp0.." || exit /b 1
 %*
 exit /b %ERRORLEVEL%
