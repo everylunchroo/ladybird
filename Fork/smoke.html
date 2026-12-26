@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fork smoke test</title>
+</head>
+<body>
+<p id="out">script did not run</p>
+<script>
+// verify.ps1 looks for this marker, so a pass needs HTML parsing, the DOM and JavaScript to all work.
+document.getElementById("out").textContent = "fork-smoke-" + ["o", "k"].join("");
+</script>
+</body>
+</html>
