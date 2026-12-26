@@ -89,17 +89,36 @@ function Invoke-Build {
     if ($LASTEXITCODE -ne 0) { Stop-Verify "build exited with $LASTEXITCODE" }
 }
 
+# Runs the suites that the ctest arguments select, echoes the output, and returns the lines. $LASTEXITCODE holds
+# ctest's exit code.
+function Invoke-Suites([string[]]$Selection) {
+    Push-Location $Repo
+    try {
+        & $script:ctest --preset $Preset --test-dir $buildDir --output-on-failure --parallel @Selection 2>&1 |
+            ForEach-Object { $line = "$_"; Write-Host $line; $line }
+    }
+    finally { Pop-Location }
+}
+
+# The browser tests keep every core busy for minutes. A suite that starts a browser beside them runs out of its
+# 15 seconds, so the other suites run first, and no test of theirs is ever excused.
 function Invoke-Tests {
-    Write-Host 'verify: test'
-    $lines = Invoke-InBuildEnv "py Meta\ladybird.py test --preset $Preset"
+    $script:ctest = (Invoke-InBuildEnv 'where ctest' 6>$null | Select-Object -First 1)
+    $env:LADYBIRD_SOURCE_DIR = $Repo -replace '\\', '/'
+
+    Write-Host "verify: test, the suites other than $WebSuite"
+    Invoke-Suites '-E', "^$WebSuite`$" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Stop-Verify "tests outside $WebSuite exited with $LASTEXITCODE" }
+
+    Write-Host "verify: test, $WebSuite"
+    $lines = Invoke-Suites '-R', "^$WebSuite`$"
     if ($LASTEXITCODE -eq 0) { return }
     $exitCode = $LASTEXITCODE
 
     $candidates = Get-RecheckCandidates $lines
-    if ($null -eq $candidates) { Stop-Verify "test exited with $exitCode" }
+    if ($null -eq $candidates) { Stop-Verify "$WebSuite exited with $exitCode" }
 
     Write-Host "verify: rechecking $($candidates.Count) failed browser test(s) alone, $RecheckRepeats times each"
-    $env:LADYBIRD_SOURCE_DIR = $Repo -replace '\\', '/'
     Push-Location (Join-Path $buildDir "Tests\$WebSuite\test-web")
     try {
         foreach ($test in $candidates) {
@@ -107,17 +126,6 @@ function Invoke-Tests {
                 ForEach-Object { Write-Host "$_" }
             if ($LASTEXITCODE -ne 0) { Stop-Verify "$test also fails on its own" }
         }
-    }
-    finally { Pop-Location }
-
-    # The first run stops at the first failed suite, so the others have not run yet.
-    Write-Host "verify: rest of the suite"
-    $ctest = (Invoke-InBuildEnv 'where ctest' 6>$null | Select-Object -First 1)
-    Push-Location $Repo
-    try {
-        & $ctest --preset $Preset --test-dir $buildDir --output-on-failure --parallel -E "^$WebSuite`$" |
-            ForEach-Object { Write-Host "$_" }
-        if ($LASTEXITCODE -ne 0) { Stop-Verify "tests outside $WebSuite exited with $LASTEXITCODE" }
     }
     finally { Pop-Location }
 }
