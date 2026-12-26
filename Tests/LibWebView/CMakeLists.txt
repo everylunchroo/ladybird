@@ -168,7 +168,7 @@ if (LINUX)
 endif()
 
 if (WIN32)
-    list(APPEND TEST_SOURCES TestCrashReportStore.cpp TestCrashReportWindows.cpp)
+    list(APPEND TEST_SOURCES TestCrashReportStore.cpp TestCrashReportWindows.cpp TestPlatformAuthenticatorBackendWindows.cpp)
 
     add_dependencies(TestLibWebView TestLibCoreCrashHandlerChild)
 endif()
