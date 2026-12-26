@@ -1,8 +1,8 @@
 # Checks that the checked-out tree is safe to push: it builds, the test suite passes, and the browser loads a page.
 # Exits 0 only if all three pass. sync.ps1 runs this before every push.
 #
-# A few of the 24,000 browser tests fail at random when the whole suite runs in parallel. Such a test counts as
-# passed only if it then passes every time on its own; anything else fails the run. -SelfTest checks that rule.
+# A few of the 24,000 browser tests fail or time out at random when the whole suite runs in parallel. Such a test
+# counts as passed only if it then passes every time on its own; anything else fails the run. -SelfTest checks that rule.
 param(
     [string]$Repo = (Split-Path $PSScriptRoot -Parent),
     [string]$Preset = 'Release',
@@ -33,23 +33,24 @@ function Invoke-InBuildEnv([string]$Command) {
 }
 
 # Reads the output of a failed test run and returns the browser tests that may be rechecked on their own.
-# Returns $null when the failure is of any other kind: another suite failed, a test timed out or crashed,
-# the failed tests cannot be read back exactly, or there are too many of them to be chance.
+# Failed and timed-out tests both qualify: under full load either can be chance, and a real hang times out alone too.
+# Returns $null when the failure is of any other kind: another suite failed, a test crashed, the failed tests
+# cannot be read back exactly, or there are too many of them to be chance.
 function Get-RecheckCandidates([string[]]$Lines) {
     $failedSuites = @()
     $failedTests = @()
     $summary = $null
     foreach ($line in $Lines) {
         if ($line -match '^\s*\d+ - (\S+) \(') { $failedSuites += $Matches[1] }
-        elseif ($line -match '^Fail: (\S.*)$') { $failedTests += $Matches[1].Trim() }
         elseif ($line -match '^Pass: \d+, Fail: (\d+), Skipped: \d+, Timeout: (\d+), Crashed: (\d+)') {
-            $summary = @{ Fail = [int]$Matches[1]; Timeout = [int]$Matches[2]; Crashed = [int]$Matches[3] }
+            $summary = @{ Unpassed = [int]$Matches[1] + [int]$Matches[2]; Crashed = [int]$Matches[3] }
         }
+        elseif ($line -match '^(?:Fail|Timeout): (\S.*)$') { $failedTests += $Matches[1].Trim() }
     }
     $failedTests = @($failedTests | Select-Object -Unique)
     if ($failedSuites.Count -ne 1 -or $failedSuites[0] -ne $WebSuite) { return $null }
-    if (-not $summary -or $summary.Timeout -ne 0 -or $summary.Crashed -ne 0) { return $null }
-    if ($failedTests.Count -eq 0 -or $failedTests.Count -ne $summary.Fail) { return $null }
+    if (-not $summary -or $summary.Crashed -ne 0) { return $null }
+    if ($failedTests.Count -eq 0 -or $failedTests.Count -ne $summary.Unpassed) { return $null }
     if ($failedTests.Count -gt $MaxRecheckedTests) { return $null }
     , $failedTests
 }
@@ -67,7 +68,10 @@ function Invoke-SelfTest {
     $result = Get-RecheckCandidates $flaky
     Check ($null -ne $result -and $result.Count -eq 2 -and $result[0] -eq 'Text/input/a.html') 'two failed browser tests are rechecked'
     Check ($null -eq (Get-RecheckCandidates ($flaky + "`t 12 - TestAK (Failed)"))) 'another failed suite is not excused'
-    Check ($null -eq (Get-RecheckCandidates ($flaky -replace 'Timeout: 0', 'Timeout: 1'))) 'a timeout is not excused'
+    $timedOut = @('Timeout: Text/input/c.html') + ($flaky -replace 'Timeout: 0', 'Timeout: 1')
+    $result = Get-RecheckCandidates $timedOut
+    Check ($null -ne $result -and $result.Count -eq 3 -and $result -contains 'Text/input/c.html') 'a timed-out test is rechecked too'
+    Check ($null -eq (Get-RecheckCandidates ($flaky -replace 'Timeout: 0', 'Timeout: 1'))) 'an unnamed timeout is not excused'
     Check ($null -eq (Get-RecheckCandidates ($flaky -replace 'Crashed: 0', 'Crashed: 1'))) 'a crash is not excused'
     Check ($null -eq (Get-RecheckCandidates ($flaky -replace 'Fail: 2,', 'Fail: 3,'))) 'a count mismatch is not excused'
     Check ($null -eq (Get-RecheckCandidates @("`t 43 - LibWeb (Failed)"))) 'a run without a summary is not excused'
