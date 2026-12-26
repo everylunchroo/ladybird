@@ -17,6 +17,7 @@ use liburl_rust::{BasicParseOptions, basic_parse};
 use serde_json::{Map, Value};
 
 use super::browser_settings;
+use super::crx;
 use super::extension_files::{ExtensionFiles, FileReader, OpenError, ResolvedFile};
 use super::extension_uuids::{ExtensionUuids, UuidError, generate_uuid, is_valid_uuid};
 use super::installed::{self, InstallPrompt, InstalledExtension, InstalledExtensions};
@@ -2070,6 +2071,7 @@ impl ExtensionRegistry {
                 ResourcePathError::TooLarge => InstallError::TooLarge,
                 _ => InstallError::Unreadable(source.display().to_string()),
             })?;
+        let package = crx::into_zip_archive(package).map_err(LoadError::InvalidArchive)?;
         let digest = signature::digest(&package)?;
         let staged_package = self.installed.stage_package(&package)?;
         match self.check_staged_package(&staged_package, digest, selected) {
@@ -3351,6 +3353,30 @@ mod tests {
         let path = directory.path.join(name);
         std::fs::write(&path, package_of(manifest)).unwrap();
         path
+    }
+
+    #[test]
+    fn a_crx_file_installs_as_the_unsigned_archive_in_it() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let archive = package_of(r#"{ "manifest_version": 3, "name": "Packed by Chromium", "version": "1" }"#);
+        let path = downloads.path.join("extension.crx");
+        std::fs::write(&path, super::super::crx::tests::crx3_of(&archive)).unwrap();
+
+        let mut registry = profile_registry(&profile);
+        registry.set_allow_unsigned(false);
+        assert!(matches!(
+            registry.begin_install(&path),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+        registry.set_allow_unsigned(true);
+        let (request, prompt) = registry.begin_install(&path).unwrap();
+        assert_eq!(prompt.name, "Packed by Chromium");
+        let id = registry.answer_install(request, true, 10).unwrap().unwrap().0;
+        let extension = registry.load_installed(&id).unwrap();
+        assert!(!extension.signed);
+        // NB: The package is kept without its header, so that it loads again as any other archive.
+        assert_eq!(std::fs::read(&extension.root).unwrap(), archive);
     }
 
     const INSTALLED_V1: &str = r#"{ "manifest_version": 2, "name": "Installed", "version": "1",

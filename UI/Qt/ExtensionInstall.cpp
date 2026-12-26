@@ -35,7 +35,7 @@ static QWidget* dialog_parent()
 
 void choose_extension_to_install()
 {
-    Application::show_open_file_picker(dialog_parent(), "Install Extension", "Extensions (*.xpi *.zip);;All Files (*)", WebView::IsPrivate::No, [](QUrl const& file) {
+    Application::show_open_file_picker(dialog_parent(), "Install Extension", "Extensions (*.xpi *.zip *.crx);;All Files (*)", WebView::IsPrivate::No, [](QUrl const& file) {
         if (!file.isLocalFile())
             return;
         if (auto* hub = HubConnection::the_if_connected())

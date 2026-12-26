@@ -1131,6 +1131,20 @@ fn read_background(
             is_module,
             persistent,
         })),
+        // INTEROP: Chromium has a Manifest V3 background in a service worker only. It runs here as a background script
+        //          does, in a page, so a worker that needs importScripts() or another API of workers alone fails.
+        (None, None) if has_service_worker && manifest_version >= 3 => {
+            let worker = background.string("service_worker")?.unwrap_or_default();
+            warnings.push(format!(
+                "{}: Runs as a background script, as service workers are not supported",
+                background.key_path("service_worker")
+            ));
+            Ok(Some(Background::Scripts {
+                scripts: vec![worker],
+                is_module,
+                persistent,
+            }))
+        }
         (None, None) if has_service_worker => {
             background.string("service_worker")?;
             Err(ManifestError::unsupported(
@@ -2345,9 +2359,25 @@ mod tests {
         assert!(matches!(manifest.background, Some(Background::Scripts { .. })));
         assert_eq!(manifest.warnings.len(), 1);
 
-        let error = manifest_v3(r#""background": { "service_worker": "worker.js" }"#).unwrap_err();
-        assert_eq!(error.key, "background.service_worker");
-        assert!(error.message.contains("service workers are not supported"), "{error}");
+        let manifest = manifest_v3(r#""background": { "service_worker": "worker.js", "type": "module" }"#).unwrap();
+        assert_eq!(
+            manifest.background,
+            Some(Background::Scripts {
+                scripts: vec!["worker.js".to_owned()],
+                is_module: true,
+                persistent: false
+            })
+        );
+        assert_eq!(
+            manifest.warnings,
+            ["background.service_worker: Runs as a background script, as service workers are not supported"]
+        );
+        assert_eq!(
+            manifest_v3(r#""background": { "service_worker": ["worker.js"] }"#)
+                .unwrap_err()
+                .key,
+            "background.service_worker"
+        );
     }
 
     #[test]

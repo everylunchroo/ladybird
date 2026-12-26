@@ -55,6 +55,8 @@ const FLAG_ENCRYPTED_CENTRAL_DIRECTORY: u16 = 1 << 13;
 
 const METHOD_STORED: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
+/// A deflate stream of no bytes: one last block of the fixed codes, with nothing but its end in it.
+const DEFLATED_NOTHING: [u8; 2] = [0x03, 0x00];
 
 /// Why an archive, or a file of it, cannot be read.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -338,7 +340,10 @@ impl ZipArchive {
                 if !is_valid_name(directory) {
                     return Err(ArchiveError::Invalid("a name is not a relative path"));
                 }
-                if length != 0 || compressed_length != 0 {
+                // INTEROP: The Chrome Web Store deflates the entry of a directory, to a stream of nothing.
+                let is_deflated_nothing =
+                    method == Method::Deflate && bytes.get(data_offset..data_end) == Some(&DEFLATED_NOTHING[..]);
+                if length != 0 || (compressed_length != 0 && !is_deflated_nothing) {
                     return Err(ArchiveError::Invalid("a directory has contents"));
                 }
                 if !directories.insert(directory.to_owned()) {
@@ -962,6 +967,11 @@ pub(crate) mod tests {
             error_of(archive_of(&[entry])),
             ArchiveError::Invalid("a directory has contents")
         );
+        // A directory that is deflated to a stream of nothing has no data either.
+        let entries = [TestEntry::new("d/", b"", true), TestEntry::new("d/a.txt", b"a", true)];
+        let archive = ZipArchive::new(archive_of(&entries)).unwrap();
+        assert!(archive.has_directory("d"));
+        assert_eq!(archive.read("d/a.txt").unwrap().unwrap(), b"a");
     }
 
     #[test]

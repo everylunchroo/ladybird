@@ -15,6 +15,7 @@ mod browsing_data;
 pub mod commands;
 pub mod content_scripts;
 pub mod cookies;
+mod crx;
 mod declarative_net_request;
 pub mod dns;
 pub mod downloads;
