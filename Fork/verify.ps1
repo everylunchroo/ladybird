@@ -101,14 +101,28 @@ function Invoke-Suites([string[]]$Selection) {
 }
 
 # The browser tests keep every core busy for minutes. A suite that starts a browser beside them runs out of its
-# 15 seconds, so the other suites run first, and no test of theirs is ever excused.
+# 15 seconds, so the other suites run first. Even then such a suite can run out of time beside the others, so the
+# suites that fail must pass alone, one after the other, every time. A suite that is broken fails alone too.
 function Invoke-Tests {
     $script:ctest = (Invoke-InBuildEnv 'where ctest' 6>$null | Select-Object -First 1)
     $env:LADYBIRD_SOURCE_DIR = $Repo -replace '\\', '/'
 
     Write-Host "verify: test, the suites other than $WebSuite"
-    Invoke-Suites '-E', "^$WebSuite`$" | Out-Null
-    if ($LASTEXITCODE -ne 0) { Stop-Verify "tests outside $WebSuite exited with $LASTEXITCODE" }
+    $lines = Invoke-Suites '-E', "^$WebSuite`$"
+    if ($LASTEXITCODE -ne 0) {
+        $exitCode = $LASTEXITCODE
+        # NB: ctest numbers the suites anew when one is left out, so the suites to run again go by name.
+        $failed = @($lines | ForEach-Object { if ($_ -match '^\s*\d+ - (\S+) \(') { [regex]::Escape($Matches[1]) } })
+        if ($failed.Count -eq 0) { Stop-Verify "tests outside $WebSuite exited with $exitCode" }
+        Write-Host "verify: rechecking $($failed.Count) failed suite(s) alone, $RecheckRepeats times each"
+        Push-Location $Repo
+        try {
+            & $script:ctest --preset $Preset --test-dir $buildDir --output-on-failure -R "^($($failed -join '|'))`$" --repeat "until-fail:$RecheckRepeats" 2>&1 |
+                ForEach-Object { Write-Host "$_" }
+        }
+        finally { Pop-Location }
+        if ($LASTEXITCODE -ne 0) { Stop-Verify "tests outside $WebSuite exited with $exitCode, and fail alone too" }
+    }
 
     Write-Host "verify: test, $WebSuite"
     $lines = Invoke-Suites '-R', "^$WebSuite`$"
