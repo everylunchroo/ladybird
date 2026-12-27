@@ -149,7 +149,7 @@ function Invoke-Smoke {
     $output = [IO.Path]::GetTempFileName()
     try {
         $browser = Join-Path $binDir 'ladybird.exe'
-        $process = Start-Process $browser -ArgumentList '--headless=text', $smokePage -PassThru -RedirectStandardOutput $output
+        $process = Start-Process $browser -ArgumentList '--temporary-profile', '--headless=text', $smokePage -PassThru -RedirectStandardOutput $output
         if (-not $process.WaitForExit($SmokeTimeoutSeconds * 1000)) {
             $process.Kill($true)
             Stop-Verify "the browser did not finish loading the smoke page in $SmokeTimeoutSeconds seconds"
