@@ -1,4 +1,5 @@
 ladybird_python_test(test-private-window-options.py ARGS $<TARGET_FILE:ladybird>)
+ladybird_python_test(test-install-extension-option.py ARGS $<TARGET_FILE:ladybird>)
 
 if (BUILD_TESTING AND NOT WIN32)
     if (APPLE OR LINUX)

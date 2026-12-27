@@ -203,6 +203,7 @@ public:
     };
     void begin_extension_install(StringView source, ExtensionInstallSource = ExtensionInstallSource::File);
     void answer_extension_install(u64 request_id, bool accepted);
+    void install_extension_from_command_line(StringView package);
     // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
     // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
     void set_installed_extension_enabled(StringView id, bool enabled);
@@ -983,6 +984,7 @@ private:
     HashMap<u64, Vector<ExtensionPopupStateWaiter>> m_extension_popup_state_waiters_for_testing;
     Vector<ByteString> m_extension_directories;
     Vector<ByteString> m_extension_ids_to_forget;
+    Vector<ByteString> m_extension_packages_to_install;
 
     RefPtr<WebDriverBrowserConnection> m_webdriver_browser_connection;
     bool m_webdriver_browser_connection_failed { false };

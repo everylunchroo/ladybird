@@ -631,6 +631,19 @@ void BrowserArguments::add_options(Core::ArgsParser& args_parser)
             return true;
         },
     });
+    args_parser.add_option(Core::ArgsParser::Option {
+        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
+        .help_string = "Install the WebExtension in a signed package, such as a Mozilla-signed XPI, into the profile without asking. May be specified multiple times.",
+        .long_name = "install-extension",
+        .value_name = "path",
+        .accept_value = [&](ByteString value) {
+            if (value.is_empty())
+                return false;
+
+            extension_packages_to_install.append(move(value));
+            return true;
+        },
+    });
     args_parser.add_option(enable_autoplay, "Enable multimedia autoplay", "enable-autoplay");
     args_parser.add_option(expose_experimental_interfaces, "Expose experimental IDL interfaces", "expose-experimental-interfaces");
     args_parser.add_option(expose_internals_object, "Expose internals object", "expose-internals-object");
@@ -827,6 +840,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     TRY(parsed_arguments.build_options(m_browser_options, m_request_server_options, m_web_content_options));
     m_extension_directories = move(parsed_arguments.extension_directories);
     m_extension_ids_to_forget = move(parsed_arguments.extension_ids_to_forget);
+    m_extension_packages_to_install = move(parsed_arguments.extension_packages_to_install);
     m_explicit_content_blocker_list_paths = move(parsed_arguments.content_blocker_list_paths);
 
     create_platform_options(m_browser_options, m_request_server_options, m_web_content_options);
@@ -851,6 +865,8 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
             // NB: Only a browser that starts loads or forgets extensions, and the one that runs already has.
             if (!m_extension_directories.is_empty() || !m_extension_ids_to_forget.is_empty())
                 warnln("A browser is already running with this profile, so --load-extension and --forget-extension are ignored");
+            if (!m_extension_packages_to_install.is_empty())
+                warnln("A browser is already running with this profile, so --install-extension is ignored");
             m_should_exit_after_profile_coordination = true;
             m_browser_is_unresponsive = disposition == BrowserProcess::ProcessDisposition::BrowserIsUnresponsive;
             return {};
@@ -1024,6 +1040,30 @@ void Application::initialize_extensions(ProfileOwnership ownership)
         }
         did_load_extension(extension.value());
     }
+
+    for (auto const& package : m_extension_packages_to_install)
+        install_extension_from_command_line(package);
+}
+
+// The command line stands for the user's answer to the install prompt, and only where the browser checked who signed
+// the package. An unsigned package needs the user's own word that they trust it, which only the prompt can take.
+void Application::install_extension_from_command_line(StringView package)
+{
+    auto report = [&](auto const& reason) {
+        warnln("\033[31;1mUnable to install the extension in {}:\033[0m {}", package, reason);
+    };
+    auto absolute_path = FileSystem::absolute_path(package);
+    if (absolute_path.is_error())
+        return report(absolute_path.error());
+    auto prompt = m_extension_registry->begin_install(absolute_path.value(), false);
+    if (prompt.is_error())
+        return report(prompt.error().detail);
+    if (!prompt.value().is_signed)
+        report("The package is not signed. Install it from about:extensions."sv);
+
+    // An extension that is installed now did not start with the browser, so it hears that it was installed.
+    TemporaryChange not_at_start { m_loads_extensions_at_start, false };
+    answer_extension_install(prompt.value().request_id, prompt.value().is_signed);
 }
 
 // Use the same ExtensionInfo as management.get(), including for disabled packages. Take the snapshot
