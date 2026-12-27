@@ -419,12 +419,37 @@ fn config_variables_are_in_the_order_of_their_ids() {
 }
 
 #[test]
-fn built_in_content_blocker_lists_are_off_and_have_what_the_page_shows() {
+fn trackers_are_blocked_and_sites_are_asked_for_privacy_until_the_user_says_otherwise() {
+    let values = load_json("{}").values;
+    assert!(values.content_blocker_enabled);
+    assert!(values.filter_list_updates_enabled);
+    assert!(values.global_privacy_control);
+
+    let values = load_json(
+        r#"{
+            "globalPrivacyControl": false,
+            "backgroundNetworking": { "features": { "contentBlockerSubscriptionUpdates": false } },
+            "contentBlockers": { "enabled": false, "builtInLists": { "easyList": false, "easyPrivacy": false } }
+        }"#,
+    )
+    .values;
+    assert!(!values.content_blocker_enabled);
+    assert!(!values.filter_list_updates_enabled);
+    assert!(!values.global_privacy_control);
+    assert!(values.content_blocker_lists.iter().all(|list| !list.enabled));
+}
+
+#[test]
+fn built_in_content_blocker_lists_have_what_the_page_shows_and_only_those_for_every_language_are_on() {
     let settings = load_json("{}");
     let lists = &settings.values.content_blocker_lists;
     assert_eq!(lists.len(), 27);
     for list in lists {
-        assert!(!list.enabled && list.built_in);
+        assert_eq!(
+            list.enabled,
+            ["easyList", "easyPrivacy"].contains(&list.identifier.as_str())
+        );
+        assert!(list.built_in);
         assert!(!list.identifier.is_empty() && !list.name.is_empty() && !list.description.is_empty());
         assert!(list.url.as_ref().unwrap().starts_with("https://"));
         assert_eq!(
@@ -685,6 +710,16 @@ fn describe(action: SettingsPageAction) -> Value {
 impl TestPage {
     fn new(is_welcome_page: bool) -> Self {
         let directory = TemporaryDirectory::new("settings-page");
+        // The user of these tests has turned off what protects their privacy, so that each test turns on what it is
+        // about.
+        directory.write(
+            "Settings.json",
+            r#"{
+                "globalPrivacyControl": false,
+                "backgroundNetworking": { "features": { "contentBlockerSubscriptionUpdates": false } },
+                "contentBlockers": { "enabled": false, "builtInLists": { "easyList": false, "easyPrivacy": false } }
+            }"#,
+        );
         Self {
             page: SettingsPage::new(is_welcome_page),
             settings: load_from(&directory),

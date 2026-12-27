@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The filter lists that the browser knows of. The user turns on those to use.
+//! The filter lists that the browser knows of. The user turns on those to use, and off those not to.
 
 use super::ContentBlockerList;
 
@@ -64,6 +64,10 @@ const LANGUAGE_LISTS: &[BuiltInList] = &[
     list("ruAdList", "RU AdList", "Blocks advertising on Russian and Ukrainian websites.", "https://easylist-downloads.adblockplus.org/ruadlist.txt"),
 ];
 
+/// The lists that are on until the user turns them off: the ones against advertising and tracking that are not for
+/// one language.
+const LISTS_ON_BY_DEFAULT: [&str; 2] = ["easyList", "easyPrivacy"];
+
 pub fn built_in_lists() -> Vec<ContentBlockerList> {
     let of_category = |lists: &'static [BuiltInList], language_specific| {
         lists.iter().map(move |list| ContentBlockerList {
@@ -71,7 +75,7 @@ pub fn built_in_lists() -> Vec<ContentBlockerList> {
             name: list.name.to_owned(),
             description: list.description,
             url: Some(list.url.to_owned()),
-            enabled: false,
+            enabled: LISTS_ON_BY_DEFAULT.contains(&list.identifier),
             built_in: true,
             language_specific,
         })

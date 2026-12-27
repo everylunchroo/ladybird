@@ -878,6 +878,8 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         TRY(m_settings->complete_first_run());
         m_settings->set_background_networking_enabled(false);
         m_settings->set_content_blocker_enabled(true);
+        // The tests are written for a browser that tells no site what the user prefers.
+        m_settings->apply_changes(R"({"globalPrivacyControl":false})"sv);
     }
 
     m_browser_options.urls = sanitize_urls(m_browser_options.raw_urls);
@@ -1934,6 +1936,11 @@ HashTable<String> Application::sites_without_content_blocking() const
 void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrigger trigger, Optional<StringView> requested_identifier)
 {
     if (trigger == ContentBlockerListUpdateTrigger::Automatic && !m_settings->automatic_filter_list_updates_allowed())
+        return;
+    // A browser that a program drives, or whose profile is thrown away, would download the lists that are on by default
+    // every time it starts. It uses the lists that its profile has, and downloads one when it is asked to.
+    auto is_driven_by_a_program = m_browser_options.headless_mode.has_value() || m_browser_options.webdriver_browser_endpoint.has_value();
+    if (trigger == ContentBlockerListUpdateTrigger::Automatic && (is_driven_by_a_program || profile().is_temporary()))
         return;
     if (content_blocker_list_update_in_progress() && !requested_identifier.has_value())
         return;
