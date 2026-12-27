@@ -144,6 +144,13 @@ function Invoke-Tests {
     finally { Pop-Location }
 }
 
+# The agents' tools reach the browser through the MCP server, so a browser that it cannot drive is not pushed.
+function Invoke-ControlServerTest {
+    Write-Host 'verify: control server'
+    & py -3 (Join-Path $PSScriptRoot 'ladybird-mcp\test_server.py') $binDir
+    if ($LASTEXITCODE -ne 0) { Stop-Verify "the MCP server test exited with $LASTEXITCODE" }
+}
+
 function Invoke-Smoke {
     Write-Host 'verify: smoke page'
     $output = [IO.Path]::GetTempFileName()
@@ -165,5 +172,6 @@ if ($SelfTest) { Invoke-SelfTest }
 Invoke-Build
 Invoke-Tests
 Invoke-Smoke
+Invoke-ControlServerTest
 Write-Host 'verify: passed'
 exit 0

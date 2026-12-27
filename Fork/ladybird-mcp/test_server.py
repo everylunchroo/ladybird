@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Drives a local page through the MCP server, with a throwaway profile. Run it with the folder of the browser:
+
+    py Fork\\ladybird-mcp\\test_server.py Build\\release\\bin
+"""
+
+import http.server
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+
+PAGE = b"""<!doctype html><title>Test page</title>
+<input id="who" placeholder="Name"><button onclick="out.textContent = 'Hello, ' + who.value">Greet</button>
+<input id="file" type="file" onchange="out.textContent = 'file: ' + files[0].name">
+<a href="/second">Second page</a><p id="out">nothing yet</p>
+<script>addEventListener('keydown', event => { if (event.key === 'Escape') out.textContent = 'escaped'; });</script>"""
+ANSWER_TIMEOUT_IN_SECONDS = 240
+
+
+class Pages(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<title>Second</title><p>second page</p>" if self.path == "/second" else PAGE
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *arguments):
+        pass
+
+
+class Client:
+    def __init__(self, process):
+        self.process = process
+        self.next_id = 0
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        message = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params or {}}
+        self.process.stdin.write(json.dumps(message).encode() + b"\n")
+        self.process.stdin.flush()
+        reply = json.loads(self.process.stdout.readline())
+        assert reply["id"] == self.next_id and "result" in reply, reply
+        return reply["result"]
+
+    def tool(self, name, **arguments):
+        result = self.request("tools/call", {"name": name, "arguments": arguments})
+        assert not result.get("isError"), (name, result)
+        return result["content"][0]
+
+    def text(self, name, **arguments):
+        return self.tool(name, **arguments)["text"]
+
+
+def run(client, site, upload):
+    assert client.request("initialize", {"protocolVersion": "2024-11-05"})["serverInfo"]["name"] == "ladybird"
+    names = {tool["name"] for tool in client.request("tools/list")["tools"]}
+    assert {"open_tab", "snapshot", "click", "eval_page"} <= names, names
+
+    assert "Test page" in client.text("open_tab", url=site)
+    elements = client.text("snapshot")
+    field = next(line.split()[0] for line in elements.splitlines() if '"Name"' in line)
+    button = next(line.split()[0] for line in elements.splitlines() if '"Greet"' in line)
+    assert field.startswith("e") and button.startswith("e"), elements
+    client.text("type_text", ref=field, text="Ladybird")
+    client.text("click", ref=button)
+    assert "Hello, Ladybird" in client.text("page_text")
+    assert client.text("page_text", selector="#out") == "Hello, Ladybird"
+
+    client.text("click", selector="#who")
+    client.text("type_text", text="!")
+    client.text("press_key", key="a", modifiers=["shift"], repeat=2)
+    assert client.text("eval_page", code="return who.value") == "Ladybird!AA"
+    client.text("press_key", key="Escape")
+    assert client.text("eval_page", code="return document.querySelector('#out').textContent") == "escaped"
+    client.text("upload_file", paths=[str(upload)])
+    assert client.text("eval_page", code="return out.textContent") == f"file: {upload.name}"
+    waited = "await new Promise(done => setTimeout(done, 50)); return [1, {a: 2}]"
+    assert client.text("eval_page", code=waited) == '[1, {"a": 2}]'
+
+    assert "Second" in client.text("open_tab", url=site + "second")
+    tabs = client.text("list_tabs")
+    assert "Test page" in tabs and "(active): Second" in tabs, tabs
+    # The browser starts with a tab of its own, so there are three.
+    first, second = (int(line.split()[0].rstrip(":")) for line in tabs.splitlines() if "127.0.0.1" in line)
+    assert "Test page" in client.text("navigate", url=site, id=second)
+    assert "Second" in client.text("navigate", action="back")
+    assert client.text("eval_page", code="return document.title", tab=first) == "Test page"
+    assert client.tool("screenshot")["mimeType"] == "image/png"
+    assert str(second) not in client.text("close_tabs", ids=[second])
+
+    missing = client.request("tools/call", {"name": "click", "arguments": {"selector": "#not-there"}})
+    assert missing["isError"] and "no such element" in missing["content"][0]["text"], missing
+    unnamed = client.request("tools/call", {"name": "click", "arguments": {}})
+    assert unnamed["isError"] and "Give a ref" in unnamed["content"][0]["text"], unnamed
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        upload = pathlib.Path(directory) / "upload.txt"
+        upload.write_text("x")
+        environment = {
+            **os.environ,
+            "LADYBIRD_MCP_BIN": str(pathlib.Path(sys.argv[1]).resolve()),
+            "LADYBIRD_MCP_PROFILE_PATH": str(pathlib.Path(directory) / "profile"),
+        }
+        script = pathlib.Path(__file__).with_name("server.py")
+        command = [sys.executable, str(script)]
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment)
+        watchdog = threading.Timer(ANSWER_TIMEOUT_IN_SECONDS, process.kill)
+        watchdog.start()
+        try:
+            run(Client(process), f"http://127.0.0.1:{server.server_port}/", upload)
+        finally:
+            watchdog.cancel()
+            process.stdin.close()
+            process.wait(timeout=30)
+    print("ladybird-mcp test passed")
+
+
+if __name__ == "__main__":
+    main()
