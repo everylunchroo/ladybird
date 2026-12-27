@@ -7,6 +7,7 @@ parent.postMessage(
             order: document.documentElement.dataset.order,
             mainWorldSaw: window.mainWorldSaw,
             pageSaw: window.pageSaw,
+            pageSawChrome: window.pageSawChrome,
         },
     },
     "*"

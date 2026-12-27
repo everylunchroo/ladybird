@@ -2,7 +2,9 @@
 <script src="../include.js"></script>
 <script>
     // The content scripts that the manifest puts in the page's world run there, in the order of the manifest among
-    // those of the extension's own world, share their globals with the page, and get nothing of the extension.
+    // those of the extension's own world, share their globals with the page, and get nothing of the extension. The
+    // extension is built for a browser whose pages have no chrome object, so its scripts of the page's world find none,
+    // and the page still finds the one it expects, unless such a script brought its own.
     promiseTest(async () => {
         const server = httpTestServer();
         // NB: Other copies of this test may run at the same time, so each copy names its page with an ID of its own.
@@ -14,21 +16,31 @@
                 body: `<!DOCTYPE html><script>
                     document.documentElement.dataset.order += "page ";
                     window.pageSaw = window.mainWorldGlobal;
+                    window.pageSawChrome = Object.keys(window.chrome ?? {}).join();
                 <\/script>`,
             })
         );
         url.hostname = "main-world.contentscript.localhost";
-        const report = new Promise(resolve =>
-            addEventListener("message", event => {
-                if (event.data?.mainWorld) resolve(event.data.mainWorld);
-            })
-        );
-        const frame = document.createElement("iframe");
-        frame.src = url.href;
-        document.body.appendChild(frame);
-        const { order, mainWorldSaw, pageSaw } = await report;
+        const load = async search => {
+            const report = new Promise(resolve =>
+                addEventListener("message", function listener(event) {
+                    if (!event.data?.mainWorld) return;
+                    removeEventListener("message", listener);
+                    resolve(event.data.mainWorld);
+                })
+            );
+            const frame = document.createElement("iframe");
+            frame.src = url.href + search;
+            document.body.appendChild(frame);
+            const result = await report;
+            frame.remove();
+            return result;
+        };
+        const { order, mainWorldSaw, pageSaw, pageSawChrome } = await load("");
         println(`order: ${order}`);
         println(`main world saw: ${mainWorldSaw}`);
         println(`page saw: ${pageSaw}`);
+        println(`page saw chrome keys: ${pageSawChrome}`);
+        println(`after a script brought a chrome object, page saw chrome keys: ${(await load("?own-chrome")).pageSawChrome}`);
     });
 </script>

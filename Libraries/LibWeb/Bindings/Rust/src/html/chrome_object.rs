@@ -6,13 +6,16 @@
 
 //! The window's chrome object, which pages expect of a browser whose User-Agent says Chrome.
 
+use core::ffi::c_void;
+
 use libjs_rust::api::{
-    DEFAULT_ATTRIBUTES, ErrorKind, Gc, Object, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
-    ThrowCompletionOr, Value, Vm,
+    DEFAULT_ATTRIBUTES, ErrorKind, Gc, MarkedVec, Object, PropertyKey, RawNativeFunction, RawNativeFunctionPointer,
+    Realm, ThrowCompletionOr, Value, Vm,
 };
 
 use crate::bindings::Exception;
 use crate::bindings::callback::CallbackFunction;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{NavigatorCompatibilityMode, navigator_compatibility_mode_is};
@@ -20,6 +23,7 @@ use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world_boundary::web_native;
+use crate::dom::document::CppDocument;
 use crate::html::exception_reporting::report_exception_to_console;
 use crate::navigation_timing::performance_navigation_timing::NavigationTimingType;
 use crate::navigation_timing::performance_timing::PerformanceTiming;
@@ -271,6 +275,43 @@ fn app_object(vm: &Vm, realm: Gc<Realm>) -> Gc<Object> {
             ("RunningState", Value::from_object(running_states)),
         ],
     )
+}
+
+const CHROME: &PropertyKey = const { &PropertyKey::from_constant_string("chrome") };
+
+/// Runs the steps with the chrome property of the document's window undefined, as it is in a browser whose pages have
+/// no chrome object, and gives the property its value back afterwards unless the steps gave it another one. The
+/// property keeps its place among the window's properties, which pages can see. A chrome property that holds an
+/// extension API, or that the window does not hold as a value, stays as it is.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_run_without_the_chrome_object_of_the_page(
+    document: &LentCppCell<cpp_class::Document>,
+    steps: extern "C" fn(*mut c_void),
+    context: *mut c_void,
+) {
+    let vm = document.vm();
+    let global_object = CppDocument::from_lent(document)
+        .relevant_settings_object()
+        .realm()
+        .global_object();
+    let runtime = const { &PropertyKey::from_constant_string("runtime") };
+    let hidden = global_object
+        .storage_get(vm, CHROME)
+        .filter(|property| property.value.is_object() && property.value.as_object().storage_get(vm, runtime).is_none());
+    let Some(hidden) = hidden else {
+        steps(context);
+        return;
+    };
+    let rooted = MarkedVec::new(vm);
+    rooted.push(hidden.value);
+    global_object.define_direct_property(vm, CHROME, Value::UNDEFINED, hidden.attributes);
+    steps(context);
+    let is_still_undefined = global_object
+        .storage_get(vm, CHROME)
+        .is_some_and(|property| property.value.is_undefined());
+    if is_still_undefined {
+        global_object.define_direct_property(vm, CHROME, hidden.value, hidden.attributes);
+    }
 }
 
 /// Whether the global object of the realm, a window, has a chrome property.

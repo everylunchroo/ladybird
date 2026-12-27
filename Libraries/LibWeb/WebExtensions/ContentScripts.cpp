@@ -34,6 +34,8 @@ GC::Cell* web_bindings_realm_of_wrapper_world_for_window(Web::Bindings::Wrappabl
 bool web_bindings_wrapper_world_origin_is_decided(GC::ForeignCell& wrapper_world);
 void web_bindings_decide_wrapper_world_origin(GC::ForeignCell& wrapper_world, URL::FFI::FfiOrigin const*);
 void web_bindings_restrict_compilation_in_wrapper_world(GC::ForeignCell& wrapper_world, bool allows_eval, bool allows_wasm);
+// Defined in Bindings/Rust/src/html/chrome_object.rs.
+void web_html_run_without_the_chrome_object_of_the_page(Web::DOM::Document&, void (*steps)(void* context), void* context);
 // Defined in Bindings/Rust/src/html/running_scripts.rs.
 void web_html_run_a_classic_script_for_settled_json_result(Web::HTML::ClassicScript&, bool wants_result, bool clone_result, u64 context, void (*on_settled)(u64 context, bool threw, FlatPtr string));
 }
@@ -272,6 +274,32 @@ static bool prepare_user_script(DOM::Document& document, ContentScriptsOfExtensi
     return document.is_fully_active();
 }
 
+static bool extension_is_built_for_gecko(String const& api_bootstrap_json)
+{
+    auto bootstrap = JsonValue::from_string(api_bootstrap_json);
+    if (bootstrap.is_error() || !bootstrap.value().is_object())
+        return false;
+    auto manifest = bootstrap.value().as_object().get_object("manifest"sv);
+    if (!manifest.has_value())
+        return false;
+    auto settings = manifest->get_object("browser_specific_settings"sv);
+    return settings.has_value() && settings->has_object("gecko"sv);
+}
+
+// Runs what starts a script of the extension in the document.
+// INTEROP: A page has no chrome object in the browser that an extension with Gecko settings is built for, and such an
+//          extension's script of the page's world brings a stand-in for the extension API only where it finds none. So
+//          that script starts without the chrome object that pages expect of a browser whose User-Agent says Chrome.
+static void start_script(DOM::Document& document, ContentScriptFile const& file, String const& api_bootstrap_json, Function<void()> start)
+{
+    if (file.world != ContentScriptWorld::Main || !extension_is_built_for_gecko(api_bootstrap_json)) {
+        start();
+        return;
+    }
+    web_html_run_without_the_chrome_object_of_the_page(
+        document, [](void* start) { (*static_cast<Function<void()>*>(start))(); }, &start);
+}
+
 static void run_scripts(DOM::Document& document, ContentScriptsOfExtension const& scripts, Vector<ContentScriptFile> const& files)
 {
     u64 user_script_number = 0;
@@ -286,7 +314,7 @@ static void run_scripts(DOM::Document& document, ContentScriptsOfExtension const
         auto script = create_script(document, scripts.extension_uuid, scripts.extension_load_serial, scripts.api_bootstrap_json, file);
         if (!script)
             return;
-        (void)script->run();
+        start_script(document, file, scripts.api_bootstrap_json, [&] { (void)script->run(); });
     }
 }
 
@@ -321,14 +349,18 @@ static void inject_now(DOM::Document& document, ContentInjection const& injectio
                 break;
             if (index + 1 == injection.files.size()) {
                 auto format = injection.clone_result ? ScriptResult::StructuredClone : ScriptResult::JSON;
-                run_script_for_settled_result(document, *script, format, move(callback));
+                start_script(document, injection.files[index], injection.api_bootstrap_json, [&] {
+                    run_script_for_settled_result(document, *script, format, move(callback));
+                });
                 return;
             }
             auto outcome = ContentInjectionOutcome::Done;
             Optional<String> message;
-            run_script_for_settled_result(document, *script, ScriptResult::Ignore, [&](ContentInjectionOutcome script_outcome, Optional<String> script_message) {
-                outcome = script_outcome;
-                message = move(script_message);
+            start_script(document, injection.files[index], injection.api_bootstrap_json, [&] {
+                run_script_for_settled_result(document, *script, ScriptResult::Ignore, [&](ContentInjectionOutcome script_outcome, Optional<String> script_message) {
+                    outcome = script_outcome;
+                    message = move(script_message);
+                });
             });
             if (outcome != ContentInjectionOutcome::Done) {
                 callback(outcome, move(message));
