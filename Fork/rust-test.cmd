@@ -8,5 +8,11 @@ setlocal
 if "%~1"=="" echo usage: rust-test.cmd ^<crate^> 1>&2 & exit /b 1
 set "LIBRARIES=%~dp0..\Build\release\lib"
 set "LINK=%LIBRARIES%\lagom-unicode.lib %LIBRARIES%\lagom-core.lib %LIBRARIES%\lagom-ipc.lib"
+rem Some crates ask for the libraries of vcpkg, and for three of them by the names they have on other systems.
+set "VCPKG_LIBRARIES=%~dp0..\Build\release\vcpkg_installed\x64-windows\lib"
+set "ALIASES=%~dp0..\Build\release\rust-test-libraries"
+if not exist "%ALIASES%" mkdir "%ALIASES%"
+for %%n in (curl ssl crypto) do copy /y "%VCPKG_LIBRARIES%\lib%%n.lib" "%ALIASES%\%%n.lib" >nul
+set "LIB=%ALIASES%;%VCPKG_LIBRARIES%;%LIBRARIES%;%LIB%"
 call "%~dp0env.cmd" ninja -C Build\release %~1-test
 exit /b %ERRORLEVEL%
