@@ -21,6 +21,7 @@
 #include <AK/Windows.h>
 #include <AK/kmalloc.h>
 #include <LibCore/AccessBroker.h>
+#include <LibCore/BusyEventLoopWatch.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementationWindows.h>
 #include <LibCore/EventLoopTimer.h>
@@ -711,7 +712,9 @@ size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
 
     start_socket_poll(*thread_data, timeout != 0);
 
+    BusyEventLoopWatch::event_loop_will_wait();
     BOOL success = GetQueuedCompletionStatusEx(thread_data->iocp.handle, entries, completion_entry_count, &entries_removed, timeout, FALSE);
+    BusyEventLoopWatch::event_loop_did_wait();
     dbgln_if(debug_event_loop, "Event loop dequed {} events", entries_removed);
 
     if (success) {

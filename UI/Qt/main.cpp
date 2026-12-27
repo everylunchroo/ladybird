@@ -42,7 +42,10 @@
 #endif
 
 #if defined(AK_OS_WINDOWS)
+#    include <AK/LexicalPath.h>
 #    include <AK/Windows.h>
+#    include <LibCore/StandardPaths.h>
+#    include <LibWebView/DebugLogFile.h>
 
 static bool standard_stream_is_open(DWORD standard_handle)
 {
@@ -110,6 +113,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
 #if defined(AK_OS_WINDOWS)
     print_to_console_of_parent_process_if_asked_to();
+    // NB: Before the Hub is started, which inherits the standard error of this process and hands it on.
+    if (auto result = WebView::write_standard_error_to_log_file_if_it_is_closed(LexicalPath::join(Core::StandardPaths::user_data_directory(), "Logs"sv).string()); result.is_error())
+        warnln("Unable to write the debug output to a log file: {}", result.error());
 #else
     MUST(Core::System::signal(SIGPIPE, SIG_IGN));
 #endif

@@ -37,6 +37,7 @@ endif()
 
 if (WIN32)
     list(APPEND TEST_SOURCES
+        TestLibCoreBusyEventLoopWatchWindows.cpp
         TestLibCoreCrashHandlerWindows.cpp
         TestLibCoreNotifierWindows.cpp
         TestLibCoreProcessWindows.cpp

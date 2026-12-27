@@ -46,6 +46,7 @@ if (WIN32)
     list(APPEND SOURCES
         AccessBroker.cpp
         AnonymousBufferWindows.cpp
+        BusyEventLoopWatchWindows.cpp
         EventLoopImplementationWindows.cpp
         FileWindows.cpp
         HandleWindows.cpp
