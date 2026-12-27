@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<script src="include.js"></script>
+<style>
+    pre {
+        font: 16px SerenitySans;
+    }
+</style>
+<!-- A line that doesn't wrap is one fragment however long it is, the way a minified file shows in a code viewer. The
+     accessibility tree reports where each of its characters is, which has to take time in proportion to the length of
+     the line: Looking for each character's cluster among all the clusters of the line took minutes for a line of a
+     million characters, with the page frozen for as long. -->
+<pre id="line"></pre>
+<script>
+    test(() => {
+        const text = document.getElementById("line").appendChild(new Text("local a=b;".repeat(60000)));
+        const offsets = internals.accessibilityCharacterOffsets(text).split(" ").map(pair => pair.split(",").map(Number));
+        println(`${offsets.length} offsets for ${text.data.length} characters`);
+        let decreases = 0;
+        for (let i = 1; i < offsets.length; i++) {
+            if (offsets[i][0] < offsets[i - 1][0])
+                decreases++;
+        }
+        println(`x decreases along the line: ${decreases} times`);
+        println(`distinct line tops: ${new Set(offsets.map(offset => offset[1])).size}`);
+    });
+</script>

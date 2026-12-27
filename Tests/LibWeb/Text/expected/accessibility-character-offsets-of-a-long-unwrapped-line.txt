@@ -1,0 +1,3 @@
+600000 offsets for 600000 characters
+x decreases along the line: 0 times
+distinct line tops: 1

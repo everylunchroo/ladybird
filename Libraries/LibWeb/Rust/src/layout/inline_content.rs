@@ -397,6 +397,8 @@ impl GlyphRunRecord {
 pub struct ClusterGeometry {
     clusters: Vec<ClusterExtent>,
     advances_in_text_order: bool,
+    /// Whether each cluster ends where the next one starts, or before it.
+    clusters_are_apart: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -476,17 +478,29 @@ impl ClusterGeometry {
         let advances_in_text_order = clusters
             .windows(2)
             .all(|pair| pair[0].end <= pair[1].start && pair[0].left <= pair[1].left);
+        let clusters_are_apart = clusters.windows(2).all(|pair| pair[0].end <= pair[1].start);
         Self {
             clusters,
             advances_in_text_order,
+            clusters_are_apart,
         }
     }
 
     /// The inline coordinate of the caret at `offset`. Where one cluster ends and another starts, `downstream` picks
     /// the one that starts there.
     pub fn x_for_offset(&self, offset: usize, downstream: bool) -> Option<f32> {
+        // OPTIMIZATION: Of clusters that are apart, only the last two that start at or before the offset can hold it
+        //               (the one it is in or starts, and the one that ends there), so they are found without a walk
+        //               over all of them: a caller asks for every offset of a run, and a line that doesn't wrap is
+        //               one run however long it is.
+        let candidates = if self.clusters_are_apart {
+            let end = self.clusters.partition_point(|cluster| cluster.start() <= offset);
+            &self.clusters[end.saturating_sub(2)..end]
+        } else {
+            &self.clusters[..]
+        };
         let mut fallback = None;
-        for cluster in self.clusters.iter().filter(|c| (c.start()..=c.end()).contains(&offset)) {
+        for cluster in candidates.iter().filter(|c| (c.start()..=c.end()).contains(&offset)) {
             let x = cluster.x_at(offset);
             if offset != if downstream { cluster.end() } else { cluster.start() } {
                 return Some(x);
