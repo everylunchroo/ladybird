@@ -57,7 +57,7 @@ function New-Verify([hashtable]$Scenario, [int]$ExitCode) {
 }
 
 function Invoke-Sync([hashtable]$Scenario, [string]$Mode, [string]$Verify) {
-    & pwsh -NoProfile -File $sync -Mode $Mode -Repo $Scenario.Work -VerifyCommand $Verify *> (Join-Path $Scenario.Dir 'sync-output.txt')
+    & pwsh -NoProfile -File $sync -Mode $Mode -Repo $Scenario.Work -VerifyCommand $Verify -InstallCommand none *> (Join-Path $Scenario.Dir 'sync-output.txt')
     $LASTEXITCODE
 }
 

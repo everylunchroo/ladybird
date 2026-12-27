@@ -17,7 +17,9 @@ param(
     [string]$UpstreamBranch = 'master',
     [string]$PushRemote = 'origin',
     [string]$MirrorBranch = 'master',
-    [string]$VerifyCommand = (Join-Path $PSScriptRoot 'verify.ps1')
+    [string]$VerifyCommand = (Join-Path $PSScriptRoot 'verify.ps1'),
+    # Run after a push, to put the checked build where the user's browser starts from. 'none' turns it off.
+    [string]$InstallCommand = (Join-Path $PSScriptRoot 'install.ps1')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -80,6 +82,11 @@ function Complete-Sync {
     Invoke-Git push $PushRemote "${upstreamTip}:refs/heads/$MirrorBranch" | Out-Null
     Invoke-Git push $lease $PushRemote "HEAD:refs/heads/$Branch" | Out-Null
     Invoke-Git fetch -q $PushRemote | Out-Null
+    if ($InstallCommand -ne 'none') {
+        # What was pushed is checked and stays pushed, whether or not the copy for daily use could be replaced.
+        & $InstallCommand
+        if ($LASTEXITCODE -ne 0) { Write-Step "the install failed (exit $LASTEXITCODE); the push stands" }
+    }
     Stop-Sync $ExitDone "done: '$Branch' is at $(Get-Rev HEAD) on top of $upstreamTip, pushed to $PushRemote"
 }
 
