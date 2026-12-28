@@ -5,10 +5,11 @@
  */
 
 use crate::bitmap::{AlphaType, Bitmap, BitmapBuffer, BitmapFormat};
-use crate::image_decoder::{AnimationFrame, DecodeError, EncodedImage, ImageDecoder, OpenImage};
+use crate::image_decoder::{DecodeError, EncodedImage, ImageDecoder, OpenImage};
+use crate::memory::{self, Reservation};
 use jxl::api::{
-    Event, ExtraChannel, JxlColorEncoding, JxlColorProfile, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
-    JxlPixelFormat, JxlPrimaries, JxlSignature, JxlTransferFunction, JxlWhitePoint, check_signature,
+    Event, ExtraChannel, JxlBasicInfo, JxlColorEncoding, JxlColorProfile, JxlDecoder, JxlDecoderOptions,
+    JxlOutputBuffer, JxlPixelFormat, JxlPrimaries, JxlSignature, JxlTransferFunction, JxlWhitePoint, check_signature,
 };
 use libimagedecoderclient_rust::image::{ColorSpace, IntSize};
 
@@ -48,9 +49,45 @@ fn cicp(profile: &JxlColorProfile) -> Option<(u8, u8)> {
     Some((primaries, transfer))
 }
 
-fn decode_header(input: &mut &[u8], options: JxlDecoderOptions) -> Option<JxlDecoder> {
+/// How many bytes each sample of a frame takes up in the decoder, where each channel of a pixel has one sample.
+const BYTES_PER_SAMPLE: u64 = 4;
+
+fn decode_header_with_limit(input: &mut &[u8], sample_limit: Option<usize>) -> Option<JxlDecoder> {
+    let mut options = JxlDecoderOptions::default();
+    // All decoded frames are full-canvas, coalesced frames.
+    options.coalescing = true;
+    options.sample_limit = sample_limit;
     let mut decoder = JxlDecoder::new(options);
-    matches!(decoder.process(input, None, None), Ok(Event::BasicInfo)).then_some(decoder)
+    let Ok(Event::BasicInfo) = decoder.process(input, None, None) else {
+        return None;
+    };
+    let extra_channel_count = decoder.basic_info()?.extra_channels.len();
+    decoder.set_pixel_format(JxlPixelFormat::rgba8(extra_channel_count)).ok()?;
+    Some(decoder)
+}
+
+fn decode_header(input: &mut &[u8]) -> Option<JxlDecoder> {
+    let Some(limit) = memory::limit() else {
+        return decode_header_with_limit(input, None);
+    };
+    // A frame can be larger than its image, and the decoder allocates its memory itself. One with more samples than the
+    // image has, and than fit in the memory that the decode may ever hold, is refused.
+    let image_sample_count = sample_count(decode_header_with_limit(&mut &**input, None)?.basic_info()?);
+    let sample_limit = image_sample_count.max(limit / BYTES_PER_SAMPLE);
+    let sample_limit = usize::try_from(sample_limit).unwrap_or(usize::MAX).saturating_add(1);
+    decode_header_with_limit(input, Some(sample_limit))
+}
+
+fn sample_count(basic_info: &JxlBasicInfo) -> u64 {
+    // The decoder pads the rows of a frame to 16 samples, as the file has them before the orientation turns the image.
+    let (width, height) = match basic_info.size {
+        (width, height) if basic_info.orientation.is_transposing() => (height, width),
+        size => size,
+    };
+    (width as u64)
+        .next_multiple_of(16)
+        .saturating_mul(height as u64)
+        .saturating_mul(3 + basic_info.extra_channels.len() as u64)
 }
 
 fn duration_in_milliseconds(duration: Option<f64>) -> u32 {
@@ -69,44 +106,85 @@ fn maximum_content_light_level(intensity_target: f32, transfer_characteristics: 
     if is_known { intensity_target } else { 0.0 }
 }
 
-fn decode_frames(
-    mut decoder: JxlDecoder,
-    mut input: &[u8],
-    size: IntSize,
-    alpha_type: AlphaType,
-) -> Result<Vec<AnimationFrame>, DecodeError> {
-    const FAILURE: DecodeError = DecodeError("Failed to decode a JPEG XL image");
+const FAILURE: DecodeError = DecodeError("Failed to decode a JPEG XL image");
 
-    let mut frames = Vec::new();
+/// The animation, decoded up to one of its frames.
+struct Playback {
+    decoder: JxlDecoder,
+    has_more_frames: bool,
+    /// How many bytes of the file the decoder has read.
+    offset: usize,
+    decoded_frame_count: usize,
+    /// For the memory of the decoder, which it allocates itself.
+    _working_memory: Reservation,
+}
+
+impl Playback {
+    fn new(data: &[u8]) -> Result<Self, DecodeError> {
+        let mut input = data;
+        let decoder = decode_header(&mut input).ok_or(FAILURE)?;
+        // An estimate of the one frame that the decoder of an animation keeps to draw later ones over. The decoder of
+        // an image that is not one keeps none.
+        let basic_info = decoder.basic_info().ok_or(FAILURE)?;
+        let byte_count = match basic_info.animation {
+            Some(_) => sample_count(basic_info).saturating_mul(BYTES_PER_SAMPLE),
+            None => 0,
+        };
+        Ok(Self {
+            decoder,
+            has_more_frames: true,
+            offset: data.len() - input.len(),
+            decoded_frame_count: 0,
+            _working_memory: Reservation::new(byte_count)?,
+        })
+    }
+
+    /// Moves on past the next frame, with its pixels decoded to the bitmap if there is one. Gives how long the frame is
+    /// shown, in milliseconds.
+    fn decode_next_frame(&mut self, data: &[u8], bitmap: Option<&mut BitmapBuffer>) -> Result<u32, DecodeError> {
+        let mut input = &data[self.offset..];
+        let Ok(Event::FrameHeader) = self.decoder.process(&mut input, None, None) else {
+            return Err(FAILURE);
+        };
+        let duration = duration_in_milliseconds(self.decoder.frame_header().ok_or(FAILURE)?.duration);
+        let result = match bitmap {
+            Some(bitmap) => {
+                let size = bitmap.size();
+                let stride = bitmap.pitch();
+                let row_bytes = size.width as usize * 4;
+                let output_buffer =
+                    JxlOutputBuffer::new_with_stride(bitmap.pixels_mut(), size.height as usize, row_bytes, stride);
+                self.decoder.process(&mut input, Some(&mut [output_buffer]), None)
+            }
+            None => self.decoder.process(&mut input, None, None),
+        };
+        let Ok(Event::FrameComplete { has_more_frames }) = result else {
+            return Err(FAILURE);
+        };
+        self.has_more_frames = has_more_frames;
+        self.decoded_frame_count += 1;
+        self.offset = data.len() - input.len();
+        Ok(duration)
+    }
+}
+
+/// How long each frame is shown.
+fn read_frame_durations(data: &[u8]) -> Result<Vec<u32>, DecodeError> {
+    let mut playback = Playback::new(data)?;
+    let mut durations = Vec::new();
     loop {
-        let Ok(Event::FrameHeader) = decoder.process(&mut input, None, None) else {
-            return Err(FAILURE);
-        };
-        let duration = duration_in_milliseconds(decoder.frame_header().ok_or(FAILURE)?.duration);
-
-        let mut bitmap = BitmapBuffer::new(BitmapFormat::RGBA8888, alpha_type, size)?;
-        let stride = bitmap.pitch();
-        let row_bytes = size.width as usize * 4;
-        let output_buffer =
-            JxlOutputBuffer::new_with_stride(bitmap.pixels_mut(), size.height as usize, row_bytes, stride);
-        let Ok(Event::FrameComplete { has_more_frames }) =
-            decoder.process(&mut input, Some(&mut [output_buffer]), None)
-        else {
-            return Err(FAILURE);
-        };
-        frames.push(AnimationFrame {
-            bitmap: bitmap.into_bitmap(),
-            duration,
-        });
-
-        if !has_more_frames {
-            return Ok(frames);
+        durations.push(playback.decode_next_frame(data, None)?);
+        if !playback.has_more_frames {
+            return Ok(durations);
         }
     }
 }
 
 struct JpegXl {
-    frames: Vec<AnimationFrame>,
+    data: EncodedImage,
+    size: IntSize,
+    alpha_type: AlphaType,
+    playback: Option<Playback>,
 }
 
 pub fn sniff(data: &[u8]) -> bool {
@@ -120,14 +198,7 @@ pub fn open(data: &EncodedImage) -> Result<OpenImage, DecodeError> {
     const INVALID_HEADER: DecodeError = DecodeError("Failed to read the header of a JPEG XL image");
 
     let mut input = data.as_slice();
-    let mut options = JxlDecoderOptions::default();
-    // All decoded frames are full-canvas, coalesced frames.
-    options.coalescing = true;
-    let mut decoder = decode_header(&mut input, options).ok_or(INVALID_HEADER)?;
-    let extra_channel_count = decoder.basic_info().ok_or(INVALID_HEADER)?.extra_channels.len();
-    decoder
-        .set_pixel_format(JxlPixelFormat::rgba8(extra_channel_count))
-        .map_err(|_| INVALID_HEADER)?;
+    let decoder = decode_header(&mut input).ok_or(INVALID_HEADER)?;
 
     let basic_info = decoder.basic_info().ok_or(INVALID_HEADER)?;
     let (Ok(width), Ok(height)) = (basic_info.size.0.try_into(), basic_info.size.1.try_into()) else {
@@ -155,18 +226,44 @@ pub fn open(data: &EncodedImage) -> Result<OpenImage, DecodeError> {
     };
 
     let loop_count = basic_info.animation.as_ref().map_or(0, |animation| animation.num_loops);
-    // The number of frames is only known once all of them are decoded.
-    let frames = decode_frames(decoder, input, size, alpha_type)?;
+    // The number of frames of an animation is only known once the file is read through.
+    let frame_durations = if basic_info.animation.is_some() {
+        read_frame_durations(data)?
+    } else {
+        vec![0]
+    };
+    let jpeg_xl = JpegXl {
+        data: data.clone(),
+        size,
+        alpha_type,
+        playback: None,
+    };
     Ok(OpenImage {
-        frame_durations: frames.iter().map(|frame| frame.duration).collect(),
+        frame_durations,
         loop_count,
         color_space,
-        ..OpenImage::new(size, JpegXl { frames })
+        ..OpenImage::new(size, jpeg_xl)
     })
 }
 
 impl ImageDecoder for JpegXl {
     fn frame(&mut self, index: usize, _reduction_denominator: u8) -> Result<Bitmap, DecodeError> {
-        Ok(self.frames[index].bitmap.clone())
+        let mut bitmap = BitmapBuffer::new(BitmapFormat::RGBA8888, self.alpha_type, self.size)?;
+
+        // A frame that was decoded before takes starting over. So does any frame after a failure.
+        let playback = self.playback.take();
+        let mut playback = match playback.filter(|playback| index >= playback.decoded_frame_count) {
+            Some(playback) => playback,
+            None => Playback::new(&self.data)?,
+        };
+        while playback.decoded_frame_count < index {
+            playback.decode_next_frame(&self.data, None)?;
+            if !playback.has_more_frames {
+                return Err(FAILURE);
+            }
+        }
+        playback.decode_next_frame(&self.data, Some(&mut bitmap))?;
+        self.playback = Some(playback).filter(|playback| playback.has_more_frames);
+        Ok(bitmap.into_bitmap())
     }
 }
