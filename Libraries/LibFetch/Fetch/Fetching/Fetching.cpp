@@ -1413,7 +1413,16 @@ static ContentBlocker::Result check_content_blocker(Infrastructure::FetchParams 
         return {};
 
     auto type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.mode());
-    return blocker.check_request(request.current_url(), content_blocker_source_url_for_request(request), type, request.method());
+    auto result = blocker.check_request(request.current_url(), content_blocker_source_url_for_request(request), type, request.method());
+    // AD-HOC: A rule that names a host and no resource type blocks the host's documents too, as the strict blocking of
+    //         uBlock Origin does, which lets the user go on to the page. Nothing here lets the user go on, so a link to
+    //         a host that a filter list names would be a dead end. The document of a top-level traversable is fetched,
+    //         as with the blocking that other browsers have of their own, and what it loads is still filtered.
+    if (type == ContentBlocker::ResourceType::Document) {
+        result.blocked = false;
+        result.redirect = {};
+    }
+    return result;
 }
 
 static bool allows_content_blocker_redirects(Infrastructure::FetchParams const& fetch_params)

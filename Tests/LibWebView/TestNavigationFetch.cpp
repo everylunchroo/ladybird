@@ -628,13 +628,36 @@ TEST_CASE(a_blocked_request_gets_no_client)
     WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":"||blocked.test^"}})"sv);
     ScopeGuard clear_filters = [] { WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":""}})"sv); };
 
+    // NB: The document of a frame is blocked. A navigation of a top-level traversable is fetched, as the next test shows.
+    auto request = navigation_request("http://blocked.test/"sv);
+    request->set_destination(Request::Destination::IFrame);
+
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://blocked.test/"sv), clients.loader(NetworkLoader::ContentBlocking::Enabled), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), move(request), clients.loader(NetworkLoader::ContentBlocking::Enabled), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
     spin_until([&] { return outcome->responses.size() == 1; });
 
     EXPECT(outcome->responses[0]->is_network_error());
     EXPECT(clients.sites.is_empty());
+}
+
+// A rule that names a host and no resource type would block the host's documents too. Nothing lets the user go on to a
+// page that was blocked, so a link to such a host would be a dead end.
+TEST_CASE(a_navigation_to_a_host_that_a_rule_blocks_is_fetched)
+{
+    Test::HeadlessTestEnvironment environment { "TestNavigationFetchToBlockedHost"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+
+    WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":"||blocked.test^"}})"sv);
+    ScopeGuard clear_filters = [] { WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":""}})"sv); };
+
+    Clients clients;
+    auto outcome = make_ref_counted<Outcome>();
+    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://blocked.test/"sv), clients.loader(NetworkLoader::ContentBlocking::Enabled), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
+    spin_until([&] { return !clients.sites.is_empty() || !outcome->responses.is_empty(); });
+
+    EXPECT(outcome->responses.is_empty());
+    EXPECT(clients.sites == (Vector<Optional<NavigationRequestSites>> { sites_of("http://blocked.test"sv) }));
 }
 
 TEST_CASE(a_request_under_a_proxy_autoconfig_fails_without_a_client)
