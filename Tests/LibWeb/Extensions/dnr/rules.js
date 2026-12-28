@@ -16,6 +16,11 @@ async function checkRules() {
         `limits: ${api.MAX_NUMBER_OF_DYNAMIC_RULES}, ${chrome.declarativeNetRequest.MAX_NUMBER_OF_SESSION_RULES}`
     );
     lines.push(`built-in IDs: ${api.DYNAMIC_RULESET_ID}, ${chrome.declarativeNetRequest.SESSION_RULESET_ID}`);
+    // An extension written for Chrome builds its rules with the enums that Chrome gives the namespace.
+    const { RuleActionType, HeaderOperation, RequestMethod, DomainType } = chrome.declarativeNetRequest;
+    lines.push(
+        `Chrome's enums: ${RuleActionType?.BLOCK}, ${RuleActionType?.MODIFY_HEADERS}, ${RuleActionType?.ALLOW_ALL_REQUESTS}, ${HeaderOperation?.SET}, ${RequestMethod?.GET}, ${DomainType?.THIRD_PARTY}, frozen ${Object.isFrozen(RuleActionType ?? {})}`
+    );
     const token = location.hash.slice(1);
     const rule = {
         id: 1,

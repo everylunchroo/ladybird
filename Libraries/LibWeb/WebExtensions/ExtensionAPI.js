@@ -3616,6 +3616,34 @@
     };
     schemaEnums.contextMenus = schemaEnums.menus;
 
+    // INTEROP: Chrome gives declarativeNetRequest these enums, which the schemas of the other browser lack, and an
+    //          extension written for Chrome builds its rules with them. Chrome names a value in upper case with an
+    //          underscore between its words.
+    const chromeDeclarativeNetRequestEnums = {
+        __proto__: null,
+        RuleActionType: {
+            BLOCK: "block",
+            REDIRECT: "redirect",
+            ALLOW: "allow",
+            UPGRADE_SCHEME: "upgradeScheme",
+            MODIFY_HEADERS: "modifyHeaders",
+            ALLOW_ALL_REQUESTS: "allowAllRequests",
+        },
+        HeaderOperation: { APPEND: "append", SET: "set", REMOVE: "remove" },
+        RequestMethod: {
+            CONNECT: "connect",
+            DELETE: "delete",
+            GET: "get",
+            HEAD: "head",
+            OPTIONS: "options",
+            PATCH: "patch",
+            POST: "post",
+            PUT: "put",
+            OTHER: "other",
+        },
+        DomainType: { FIRST_PARTY: "firstParty", THIRD_PARTY: "thirdParty" },
+    };
+
     // NB: The enums that the schemas give content scripts too.
     const contentScriptEnumNames = {
         __proto__: null,
@@ -3651,6 +3679,12 @@
                 }
                 target[typeNames[j]] = ObjectFreeze(object);
             }
+        }
+        if (isContentScript || api.declarativeNetRequest === undefined) return;
+        const chromeTypeNames = ObjectKeys(chromeDeclarativeNetRequestEnums);
+        for (let i = 0; i < chromeTypeNames.length; ++i) {
+            const values = chromeDeclarativeNetRequestEnums[chromeTypeNames[i]];
+            api.declarativeNetRequest[chromeTypeNames[i]] = ObjectFreeze({ ...values });
         }
     }
 
