@@ -58,6 +58,7 @@ pub enum ColorTheme {
     Cherry,
     Blossom,
     Lavender,
+    Black,
 }
 
 #[repr(C)]

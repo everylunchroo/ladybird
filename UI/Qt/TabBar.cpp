@@ -1433,10 +1433,16 @@ void TabBar::paintEvent(QPaintEvent*)
             painter.save();
             painter.setOpacity(selection);
             painter.fillPath(tab_path, is_vertical ? chrome.sidebar_active_tab : chrome.selected_tab_background());
-            if (Theme::has_increased_contrast())
+            if (Theme::has_increased_contrast()) {
                 painter.strokePath(is_vertical ? tab_path : tab_path.translated(0, -0.5), QPen(chrome.divider, 1));
-            else if (is_vertical && chrome.active_tab_edge.alpha() > 0)
+            } else if (is_vertical && chrome.active_tab_edge.alpha() > 0) {
                 painter.strokePath(tab_path, QPen(chrome.active_tab_edge, 1));
+            } else if (!is_vertical && chrome.strip == chrome.selected_tab_background()) {
+                // NB: Where the strip has the color of the selected tab, as in the black theme, the fill does not show
+                //     which tab is selected, and its edge does. The path is open along the bottom, where the tab meets
+                //     the toolbar.
+                painter.strokePath(tab_path.translated(0.5, 0.5), QPen(chrome.active_tab_edge, 1));
+            }
             painter.restore();
         }
 

@@ -121,6 +121,7 @@ names!(ColorTheme {
     Cherry: "cherry",
     Blossom: "blossom",
     Lavender: "lavender",
+    Black: "black",
 });
 names!(HorizontalTabMinWidthPreset {
     Small: "small",

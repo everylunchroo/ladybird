@@ -292,6 +292,8 @@ static ColorThemeDefinition color_theme_definition(WebView::ColorTheme theme)
         definition.dark_surface_saturation = 0.14f;
         return definition;
     }
+    case WebView::ColorTheme::Black:
+        return {};
     }
     VERIFY_NOT_REACHED();
 }
@@ -363,6 +365,33 @@ static PanelColors derive_panel(PanelColors const& neutral, Optional<QColor> con
     return colors;
 }
 
+// The dark appearance of the black theme: surfaces of true black, which a display that lights each pixel by itself
+// leaves switched off. The active tab and a panel have the fill of what is behind them, so an edge tells them from it.
+static ChromeColors black_chrome()
+{
+    auto colors = dark_chrome;
+    for (auto* surface : { &colors.strip, &colors.toolbar, &colors.field_focused })
+        *surface = Qt::black;
+    colors.hover = rgba(255, 255, 255, 0.10);
+    colors.strip_hover = rgba(255, 255, 255, 0.10);
+    colors.separator = rgb(0x2a2a2e);
+    colors.divider = rgb(0x1c1c1f);
+    colors.frame = rgba(255, 255, 255, 0.14);
+    colors.active_tab_edge = rgb(0x3d3d42);
+    return colors;
+}
+
+static PanelColors black_panel()
+{
+    auto colors = dark_panel;
+    colors.surface = Qt::black;
+    colors.page = Qt::black;
+    colors.separator = rgb(0x2a2a2e);
+    colors.separator_soft = rgb(0x1c1c1f);
+    colors.edge = rgba(255, 255, 255, 0.20);
+    return colors;
+}
+
 static ColorThemeDefinition s_color_theme;
 static ChromeColors s_light_chrome = light_chrome;
 static ChromeColors s_dark_chrome = dark_chrome;
@@ -376,6 +405,11 @@ void set_color_theme(WebView::ColorTheme theme)
     s_dark_chrome = derive_chrome(dark_chrome, s_color_theme.tint, s_color_theme.dark_surface_saturation);
     s_light_panel = derive_panel(light_panel, s_color_theme.tint, SURFACE_TINT_SATURATION);
     s_dark_panel = derive_panel(dark_panel, s_color_theme.tint, s_color_theme.dark_surface_saturation);
+    // NB: The black theme has no tint, and no black for the light appearance, which stays as the neutral theme has it.
+    if (theme == WebView::ColorTheme::Black) {
+        s_dark_chrome = black_chrome();
+        s_dark_panel = black_panel();
+    }
 }
 
 // NB: With increased contrast, the chrome stays neutral whatever the color theme.

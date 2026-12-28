@@ -42,6 +42,7 @@ endif()
 
 set(TEST_SOURCES
     TestBackingStoreRelease.cpp
+    TestBlackColorTheme.cpp
     TestBookmarkStore.cpp
     TestChromeIcons.cpp
     TestClipboardItem.cpp

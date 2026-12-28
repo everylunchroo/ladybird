@@ -68,6 +68,7 @@ enum class ColorTheme : u8 {
     Cherry,
     Blossom,
     Lavender,
+    Black,
 };
 
 struct Appearance {
