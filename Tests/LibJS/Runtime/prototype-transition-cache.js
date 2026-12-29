@@ -29,7 +29,7 @@ test("shapes stay shared across garbage collection", () => {
     expect(haveSameShape(Object.create(prototype), kept)).toBeTrue();
 });
 
-test("objects made with a prototype do not keep it alive once they are gone", () => {
+const prototypeTransitionRegistry = (() => {
     evaluateSource(`
         var __cachedTransitionPrototype = {};
         for (let i = 0; i < 10; ++i) Object.create(__cachedTransitionPrototype);
@@ -37,17 +37,22 @@ test("objects made with a prototype do not keep it alive once they are gone", ()
     const registry = new FinalizationRegistry(() => {});
     registry.register(globalThis.__cachedTransitionPrototype, "prototype");
     markAsGarbage("__cachedTransitionPrototype");
-    gc();
+    return registry;
+})();
 
-    let collected = false;
-    cleanupFinalizationRegistry(registry, () => {
-        collected = true;
+// NB: The collection before the callback does not scan the stack, which can hold old copies of the prototype on Windows.
+runAfterMovingCollection(() => {
+    test("objects made with a prototype do not keep it alive once they are gone", () => {
+        let collected = false;
+        cleanupFinalizationRegistry(prototypeTransitionRegistry, () => {
+            collected = true;
+        });
+        expect(collected).toBeTrue();
+
+        // Prototypes made after the collection, which may reuse its cells, get shapes of their own.
+        for (let i = 0; i < 100; ++i) {
+            const prototype = { index: i };
+            expect(Object.getPrototypeOf(Object.create(prototype))).toBe(prototype);
+        }
     });
-    expect(collected).toBeTrue();
-
-    // Prototypes made after the collection, which may reuse its cells, get shapes of their own.
-    for (let i = 0; i < 100; ++i) {
-        const prototype = { index: i };
-        expect(Object.getPrototypeOf(Object.create(prototype))).toBe(prototype);
-    }
 });
