@@ -4,8 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Atomic.h>
+#include <AK/AtomicRefCounted.h>
 #include <AK/Hex.h>
 #include <AK/Memory.h>
+#include <AK/NonnullRefPtr.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/EventLoop.h>
@@ -83,20 +86,50 @@ static ComPtr<Credentials::IKeyCredentialManagerStatics> key_manager()
     return manager;
 }
 
+struct SharedEvent final : public AtomicRefCounted<SharedEvent> {
+    explicit SharedEvent(HANDLE event_handle)
+        : handle(event_handle)
+    {
+    }
+    ~SharedEvent()
+    {
+        if (handle)
+            CloseHandle(handle);
+    }
+
+    HANDLE handle { nullptr };
+};
+
+struct AliveFlag final : public AtomicRefCounted<AliveFlag> {
+    Atomic<bool> alive { true };
+};
+
 // Whether Windows finished what it was asked in time. This is for what Windows answers without asking anybody.
-template<typename Operation>
-static bool did_complete(ComPtr<Operation> const& operation)
+template<typename Result>
+static bool did_complete(ComPtr<Foundation::IAsyncOperation<Result>> const& operation)
 {
     ComPtr<Foundation::IAsyncInfo> progress;
     if (FAILED(operation.As(&progress)))
         return false;
     auto status = Foundation::AsyncStatus::Started;
-    for (int waited = 0; waited < s_answer_timeout_in_milliseconds; ++waited) {
-        if (FAILED(progress->get_Status(&status)) || status != Foundation::AsyncStatus::Started)
-            break;
-        Sleep(1);
+    if (SUCCEEDED(progress->get_Status(&status)) && status != Foundation::AsyncStatus::Started)
+        return status == Foundation::AsyncStatus::Completed;
+
+    HANDLE raw_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!raw_event)
+        return false;
+    auto done = make_ref_counted<SharedEvent>(raw_event);
+    auto on_done = Callback<Foundation::IAsyncOperationCompletedHandler<Result>>([done](Foundation::IAsyncOperation<Result>*, Foundation::AsyncStatus) -> HRESULT {
+        SetEvent(done->handle);
+        return S_OK;
+    });
+    if (FAILED(operation->put_Completed(on_done.Get())))
+        return false;
+    if (WaitForSingleObject(done->handle, static_cast<DWORD>(s_answer_timeout_in_milliseconds)) != WAIT_OBJECT_0) {
+        progress->Cancel();
+        return false;
     }
-    return status == Foundation::AsyncStatus::Completed;
+    return SUCCEEDED(progress->get_Status(&status)) && status == Foundation::AsyncStatus::Completed;
 }
 
 // What the key of Windows Hello signs.
@@ -118,10 +151,19 @@ public:
 
     explicit PlatformAuthenticatorBackendWindows(StringView target_name_prefix)
         : m_target_name_prefix(MUST(String::from_utf8(target_name_prefix)))
+        , m_ro_initialized(SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED)))
     {
-        // NB: Another part of the program can have started the Windows Runtime on this thread already, in its own
-        //     way. That is as good, so what this answers does not matter.
-        (void)RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    virtual ~PlatformAuthenticatorBackendWindows() override
+    {
+        m_alive->alive.store(false);
+        if (m_user_verification) {
+            m_user_verification->Cancel();
+            m_user_verification.Reset();
+        }
+        if (m_ro_initialized)
+            RoUninitialize();
     }
 
     virtual bool can_verify_user() override
@@ -303,7 +345,9 @@ private:
     template<typename Result, typename ResultInterface>
     bool watch(ComPtr<Foundation::IAsyncOperation<Result*>> const& operation, u64 user_verification_id)
     {
-        auto on_answer = Callback<Foundation::IAsyncOperationCompletedHandler<Result*>>([this, user_verification_id, event_loop = Core::EventLoop::current_weak()](Foundation::IAsyncOperation<Result*>* answered, Foundation::AsyncStatus status) -> HRESULT {
+        auto on_answer = Callback<Foundation::IAsyncOperationCompletedHandler<Result*>>([this, alive = m_alive, user_verification_id, event_loop = Core::EventLoop::current_weak()](Foundation::IAsyncOperation<Result*>* answered, Foundation::AsyncStatus status) -> HRESULT {
+            if (!alive->alive.load())
+                return S_OK;
             // NB: The answer comes on a thread of Windows, and the browser's state is touched on its own thread only.
             ComPtr<ResultInterface> result;
             auto key_status = Credentials::KeyCredentialStatus_UnknownError;
@@ -312,7 +356,9 @@ private:
                 && result
                 && SUCCEEDED(result->get_Status(&key_status))
                 && key_status == Credentials::KeyCredentialStatus_Success;
-            event_loop->deferred_invoke([this, user_verification_id, is_verified] {
+            event_loop->deferred_invoke([this, alive, user_verification_id, is_verified] {
+                if (!alive->alive.load())
+                    return;
                 did_verify_user(user_verification_id, is_verified);
             });
             return S_OK;
@@ -337,6 +383,8 @@ private:
     }
 
     String m_target_name_prefix;
+    bool m_ro_initialized { false };
+    NonnullRefPtr<AliveFlag> m_alive { make_ref_counted<AliveFlag>() };
     // The prompt that is open, if any, and who gets its answer.
     ComPtr<Foundation::IAsyncInfo> m_user_verification;
     Function<void(bool)> m_on_user_verified;
