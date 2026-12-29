@@ -1,0 +1,15 @@
+<!doctype html>
+<script src="../include.js"></script>
+<style>
+    input::slider-fill {
+        background-color: revert;
+    }
+</style>
+<input type="range" style="color: AccentColor" />
+<script>
+    test(() => {
+        const input = document.querySelector("input");
+        const fill = getComputedStyle(input, "::slider-fill").backgroundColor;
+        println(`Reverting the fill restores the system accent color: ${fill === getComputedStyle(input).color}`);
+    });
+</script>
