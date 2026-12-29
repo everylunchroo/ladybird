@@ -118,7 +118,7 @@ switch ($Mode) {
         $before = Get-Rev HEAD
         Invoke-Git update-ref $BackupRef $before | Out-Null
         Write-Step "rebasing '$Branch' ($before) onto $upstreamTip"
-        $rebaseOutput = Invoke-Git -AllowFailure rebase $UpstreamRef
+        $rebaseOutput = Invoke-Git -AllowFailure -c merge.conflictStyle=zdiff3 rebase --empty=drop $UpstreamRef
         if ($LASTEXITCODE -ne 0) {
             if (-not (Test-RebaseOpen)) { throw "rebase failed without a conflict: $($rebaseOutput -join "`n")" }
             Write-Host ($rebaseOutput -join "`n")

@@ -36,8 +36,8 @@ MODIFIERS = {"ctrl": "\ue009", "shift": "\ue008", "alt": "\ue00a", "meta": "\ue0
 NAVIGATION = {"back": "/back", "forward": "/forward", "reload": "/refresh"}
 MOST_KEY_REPEATS = 200
 HERE = pathlib.Path(__file__).resolve().parent
-# Next to an installed copy (Fork\\install.ps1 puts this file in <install>\\mcp), or in the repository beside a build.
-BIN_CANDIDATES = (HERE.parent / "bin", HERE.parent.parent / "Build" / "release" / "bin")
+# Next to an installed copy (Fork\\install.ps1 puts this file in <install>\\mcp and updates <install>\\current), or in the repository beside a build.
+BIN_CANDIDATES = (HERE.parent / "current" / "bin", HERE.parent / "bin", HERE.parent.parent / "Build" / "release" / "bin")
 
 # Gives every interactive element that can be seen a number, and tells what it is.
 TEXT_SCRIPT = "const e = arguments[0] ? document.querySelector(arguments[0]) : document.body; return e?.innerText"

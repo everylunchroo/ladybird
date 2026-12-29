@@ -4,7 +4,8 @@
 param([string]$Target = $(if ($env:LADYBIRD_INSTALL_DIR) { $env:LADYBIRD_INSTALL_DIR } else { 'D:\Programs\Ladybird' }))
 
 $ErrorActionPreference = 'Stop'
-$browser = Join-Path $Target 'bin\ladybird.exe'
+$currentBrowser = Join-Path $Target 'current\bin\ladybird.exe'
+$browser = if (Test-Path $currentBrowser) { $currentBrowser } else { Join-Path $Target 'bin\ladybird.exe' }
 if (-not (Test-Path $browser)) { throw "There is no browser in $Target. Run Fork\install.ps1 first." }
 
 $shell = New-Object -ComObject WScript.Shell

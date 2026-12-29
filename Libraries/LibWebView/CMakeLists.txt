@@ -184,7 +184,9 @@ endif()
 if (NOT WIN32)
     list(APPEND SOURCES TerminalWebView.cpp)
 else()
-    list(APPEND SOURCES CrashReportWindows.cpp DebugLogFileWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp PlatformAuthenticatorBackendWindows.cpp ZoneIdentifierWindows.cpp)
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp ZoneIdentifierWindows.cpp)
+    # Fork additions kept separate from upstream's list to avoid rebase conflicts.
+    list(APPEND SOURCES DebugLogFileWindows.cpp PlatformAuthenticatorBackendWindows.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")

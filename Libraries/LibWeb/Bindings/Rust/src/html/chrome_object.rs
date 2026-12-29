@@ -9,9 +9,11 @@
 use core::ffi::c_void;
 
 use libjs_rust::api::{
-    DEFAULT_ATTRIBUTES, ErrorKind, Gc, MarkedVec, Object, PropertyKey, RawNativeFunction, RawNativeFunctionPointer,
-    Realm, ThrowCompletionOr, Value, Vm,
+    DEFAULT_ATTRIBUTES, ErrorKind, Gc, Object, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
+    ThrowCompletionOr, Value, Vm,
 };
+// Fork addition kept on its own import line so upstream import edits do not conflict.
+use libjs_rust::api::MarkedVec;
 
 use crate::bindings::Exception;
 use crate::bindings::callback::CallbackFunction;
