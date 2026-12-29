@@ -19,6 +19,7 @@ use libgc_api::Trace;
 
 use crate::css::state_invalidation::record_current_state;
 use crate::css::style::input_types::StateFact;
+use crate::dom::element_core::INPUT_TYPE_STATE_RANGE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::element_objects::PayloadClass;
@@ -34,6 +35,7 @@ use crate::html::date_time_fields;
 use crate::html::focus::{FocusChange, FocusTrigger, last_focus_trigger};
 use crate::html::input_interaction::commit_changes_that_lost_focus;
 use crate::html::input_shadow_tree::ensure_text_node;
+use crate::html::input_shadow_tree::update_shadow_tree;
 use crate::html::input_shadow_tree::update_text_overflow;
 use crate::html::input_state;
 use crate::html::input_state::INPUT_FACT_HAS_DATE_PICKER;
@@ -152,6 +154,12 @@ pub(crate) fn moving_steps(
     _old_ancestor: NodeRef,
 ) {
     update_radio_button_group_registration_if_needed(tree, input);
+
+    // NB: Moving into or out of a disabled fieldset can enable or disable the input without changing either
+    //     element's disabled attribute, leaving the slider fill with its old inline color.
+    if type_state(input) == INPUT_TYPE_STATE_RANGE {
+        tree.owe(update_shadow_tree, input);
+    }
 }
 
 pub(crate) fn focus_change_steps(main_thread: &mut MayRunScript<'_>, input: NodeRef, change: FocusChange) {

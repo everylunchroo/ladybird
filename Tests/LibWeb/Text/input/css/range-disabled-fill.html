@@ -10,11 +10,18 @@
         const enabledColor = fillColor();
         const grayText = getComputedStyle(input).color;
 
-        for (const control of [input, input.parentElement]) {
+        const fieldset = input.parentElement;
+        for (const control of [input, fieldset]) {
             control.disabled = true;
             println(`Disabling the ${control.localName} sets the fill to GrayText: ${fillColor() === grayText}`);
             control.disabled = false;
             println(`Re-enabling the ${control.localName} restores the fill: ${fillColor() === enabledColor}`);
         }
+
+        fieldset.disabled = true;
+        document.body.moveBefore(input, null);
+        println(`Moving out of a disabled fieldset restores the fill: ${fillColor() === enabledColor}`);
+        fieldset.moveBefore(input, null);
+        println(`Moving into a disabled fieldset sets the fill to GrayText: ${fillColor() === grayText}`);
     });
 </script>
