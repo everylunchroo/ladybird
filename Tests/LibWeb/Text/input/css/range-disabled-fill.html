@@ -1,0 +1,20 @@
+<!doctype html>
+<script src="../include.js"></script>
+<fieldset>
+    <input type="range" style="color: GrayText" />
+</fieldset>
+<script>
+    test(() => {
+        const input = document.querySelector("input");
+        const fillColor = () => getComputedStyle(input, "::slider-fill").backgroundColor;
+        const enabledColor = fillColor();
+        const grayText = getComputedStyle(input).color;
+
+        for (const control of [input, input.parentElement]) {
+            control.disabled = true;
+            println(`Disabling the ${control.localName} sets the fill to GrayText: ${fillColor() === grayText}`);
+            control.disabled = false;
+            println(`Re-enabling the ${control.localName} restores the fill: ${fillColor() === enabledColor}`);
+        }
+    });
+</script>
