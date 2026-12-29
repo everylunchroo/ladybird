@@ -13,7 +13,7 @@
 namespace Core::BusyEventLoopWatch {
 
 static constexpr u64 default_threshold_in_milliseconds = 5000;
-static constexpr u64 longest_check_interval_in_milliseconds = 1000;
+static constexpr u64 longest_check_interval_in_milliseconds = 2500;
 static constexpr u64 report_again_after_this_many_times_as_long = 4;
 
 // NB: The library is loaded by the thread that goes on to run main().
@@ -31,7 +31,8 @@ static DWORD WINAPI watch(void*)
     u64 report_after = 0;
     for (;;) {
         auto const threshold = s_threshold_in_milliseconds.load();
-        Sleep(static_cast<DWORD>(max<u64>(1, min(longest_check_interval_in_milliseconds, threshold / 4))));
+        auto const step = threshold >= 2000 ? threshold / 2 : threshold / 4;
+        Sleep(static_cast<DWORD>(max<u64>(1, min(longest_check_interval_in_milliseconds, step))));
         auto const working_since = s_working_since.load();
         auto const now = GetTickCount64();
         if (reported_turn != 0 && working_since != reported_turn) {
@@ -79,7 +80,8 @@ static void start_with_defaults()
 
 void event_loop_will_wait()
 {
-    if (GetCurrentThreadId() != s_main_thread_id)
+    static thread_local bool const is_main_thread = GetCurrentThreadId() == s_main_thread_id;
+    if (!is_main_thread)
         return;
     if (!s_started.load())
         start_with_defaults();
@@ -88,7 +90,8 @@ void event_loop_will_wait()
 
 void event_loop_did_wait()
 {
-    if (GetCurrentThreadId() != s_main_thread_id)
+    static thread_local bool const is_main_thread = GetCurrentThreadId() == s_main_thread_id;
+    if (!is_main_thread)
         return;
     s_working_since.store(max<u64>(1, GetTickCount64()));
 }

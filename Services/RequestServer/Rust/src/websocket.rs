@@ -163,7 +163,13 @@ fn join(values: &[Vec<u8>]) -> Vec<u8> {
 
 impl WebSocket {
     /// Starts connecting a WebSocket for a client, which is told about everything that happens to it from then on.
-    pub fn open(server: &Rc<Server>, client: &Rc<Client>, id: u64, parameters: OpenParameters) -> Rc<Self> {
+    pub fn open(
+        server: &Rc<Server>,
+        client: &Rc<Client>,
+        multi: Rc<Multi>,
+        id: u64,
+        parameters: OpenParameters,
+    ) -> Rc<Self> {
         let OpenParameters {
             url,
             origin,
@@ -204,7 +210,7 @@ impl WebSocket {
             performance_origin: (client.id, originating_page_id),
             client: RefCell::new(Rc::downgrade(client)),
             server: server.clone(),
-            multi: client.websocket_multi.clone(),
+            multi,
             easy: RefCell::default(),
             aia_collector: AiaCollector::new(client.is_private, host.clone(), port),
             protocol: RefCell::new(libwebsocket_rust::WebSocket::new(connection_info)),

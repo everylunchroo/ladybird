@@ -9,6 +9,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
+#include <AK/kmalloc.h>
 #include <Compositor/PaintingSurface.h>
 #include <LibCore/Process.h>
 #include <LibGfx/Bitmap.h>
@@ -68,6 +69,8 @@ static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(
 #endif
 static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(1);
 static constexpr auto skia_idle_cache_release_delay = AK::Duration::from_seconds(10);
+static constexpr auto skia_periodic_cache_trim_interval = AK::Duration::from_seconds(15);
+static constexpr size_t skia_periodic_font_cache_trim_threshold = 16 * MiB;
 
 static constexpr size_t resource_cache_high_watermark(size_t limit)
 {
@@ -258,6 +261,7 @@ static void release_glyph_caches_of_system()
 
 static void return_free_heap_memory_to_system()
 {
+    ak_kmalloc_collect(HeapCollection::Force);
 #if defined(AK_OS_MACOS)
     malloc_zone_pressure_relief(nullptr, 0);
 #elif defined(AK_LIBC_GLIBC)
@@ -290,6 +294,7 @@ void SkiaBackendContext::perform_post_flush_cleanup()
 
     static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
     static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;
+    static thread_local Optional<MonotonicTime> s_last_periodic_cache_trim;
 
     // NB: Every flush restarts the idle timer, before the throttle below, so that it only fires once rendering stops.
     purge_unused_resources_once_idle();
@@ -300,6 +305,17 @@ void SkiaBackendContext::perform_post_flush_cleanup()
 
     s_last_deferred_cleanup = now;
     context->performDeferredCleanup(skia_deferred_cleanup_resource_age);
+
+    // Caret blink, animations, and video playback reset m_idle_cache_release_timer continuously, so trim unused
+    // scratch textures, oversized glyph caches, and freed allocator pages on a bounded cadence even while busy.
+    if (!s_last_periodic_cache_trim.has_value() || now - *s_last_periodic_cache_trim >= skia_periodic_cache_trim_interval) {
+        s_last_periodic_cache_trim = now;
+        if (resource_cache_bytes() > context->getResourceCacheLimit() / 2)
+            context->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
+        if (SkGraphics::GetFontCacheUsed() > skia_periodic_font_cache_trim_threshold)
+            SkGraphics::PurgeFontCache();
+        ak_kmalloc_collect();
+    }
 
     if (s_last_aggressive_cleanup.has_value() && now - *s_last_aggressive_cleanup < skia_aggressive_cleanup_interval)
         return;

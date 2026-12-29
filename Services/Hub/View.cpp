@@ -213,6 +213,16 @@ static auto forward_event(View& view)
     };
 }
 
+// For high-frequency UI-only events (hover, cursor, tooltips, perf stats) that never mutate ViewState.
+template<typename Event>
+static auto forward_event_without_state(View& view)
+{
+    return [&view](auto const&... arguments) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Event>(view.view_id(), arguments...);
+    };
+}
+
 void View::forward_callbacks_to_ui(bool is_tab)
 {
     on_refresh_extension_menu = [this](u64 request_id, WebView::ExtensionMenu const& menu) {
@@ -419,7 +429,8 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
+            if (event.type != Web::MouseEvent::Type::MouseMove)
+                push_state_to_ui();
             ui->send<Messages::HubClient::ViewFinishHandlingMouseEvent>(view_id(), *input_id, event.clone_without_browser_data(), result);
         }
     };
@@ -439,8 +450,8 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_activate_tab = forward_event<Messages::HubClient::ViewActivateTab>(*this);
     on_activate_tab_and_window = forward_event<Messages::HubClient::ViewActivateTabAndWindow>(*this);
     on_close = forward_event<Messages::HubClient::ViewClose>(*this);
-    on_link_hover = forward_event<Messages::HubClient::ViewLinkHover>(*this);
-    on_link_unhover = forward_event<Messages::HubClient::ViewLinkUnhover>(*this);
+    on_link_hover = forward_event_without_state<Messages::HubClient::ViewLinkHover>(*this);
+    on_link_unhover = forward_event_without_state<Messages::HubClient::ViewLinkUnhover>(*this);
     on_title_change = forward_event<Messages::HubClient::ViewTitleChange>(*this);
     on_url_change = forward_event<Messages::HubClient::ViewUrlChange>(*this);
     on_loading_state_change = forward_event<Messages::HubClient::ViewLoadingStateChange>(*this);
@@ -449,10 +460,10 @@ void View::forward_callbacks_to_ui(bool is_tab)
         forward(commits_load);
     };
     on_browser_history_traversal_complete = forward_event<Messages::HubClient::ViewBrowserHistoryTraversalComplete>(*this);
-    on_cursor_change = forward_event<Messages::HubClient::ViewCursorChange>(*this);
+    on_cursor_change = forward_event_without_state<Messages::HubClient::ViewCursorChange>(*this);
     on_input_method_state_change = forward_event<Messages::HubClient::ViewInputMethodStateChange>(*this);
-    on_enter_tooltip_area = forward_event<Messages::HubClient::ViewEnterTooltipArea>(*this);
-    on_leave_tooltip_area = forward_event<Messages::HubClient::ViewLeaveTooltipArea>(*this);
+    on_enter_tooltip_area = forward_event_without_state<Messages::HubClient::ViewEnterTooltipArea>(*this);
+    on_leave_tooltip_area = forward_event_without_state<Messages::HubClient::ViewLeaveTooltipArea>(*this);
     on_content_blocking_change = forward_event<Messages::HubClient::ViewContentBlockingChange>(*this);
     on_request_alert = [this](auto const& origin, auto const& message) {
         m_dialog_replies.cancel_all();
@@ -598,7 +609,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_web_content_crashed = forward_event<Messages::HubClient::ViewWebContentCrashed>(*this);
     on_crash_overlay_state_change = forward_event<Messages::HubClient::ViewCrashOverlayStateChange>(*this);
     on_crash_report_saved = forward_event<Messages::HubClient::ViewCrashReportSaved>(*this);
-    on_performance_stats = forward_event<Messages::HubClient::ViewPerformanceStats>(*this);
+    on_performance_stats = forward_event_without_state<Messages::HubClient::ViewPerformanceStats>(*this);
 
     on_compositor_layers_change = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the())

@@ -840,8 +840,21 @@ void FloatingSurfaceLayer::update()
     if (!m_visual || !m_visual->visual || !devices || m_is_rendering)
         return;
 
-    if (!m_surface || !m_surface->isVisible()) {
+    auto release_hidden_surface = [&] {
         m_visual->detach();
+        if (m_visual->content) {
+            m_visual->visual->SetContent(nullptr);
+            m_visual->content = nullptr;
+            m_visual->content_size = {};
+            m_visual->shown_size = {};
+        }
+        m_image = {};
+        m_needs_redraw = true;
+        m_damage = {};
+    };
+
+    if (!m_surface || !m_surface->isVisible()) {
+        release_hidden_surface();
         return;
     }
 
@@ -851,7 +864,7 @@ void FloatingSurfaceLayer::update()
     auto origin = extent.mapTo(window, QPoint { 0, 0 });
     auto pixel_size = QSize { static_cast<int>(AK::ceil(extent.width() * device_pixel_ratio)), static_cast<int>(AK::ceil(extent.height() * device_pixel_ratio)) };
     if (pixel_size.isEmpty()) {
-        m_visual->detach();
+        release_hidden_surface();
         return;
     }
 

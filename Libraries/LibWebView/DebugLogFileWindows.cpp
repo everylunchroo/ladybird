@@ -17,6 +17,7 @@
 namespace WebView {
 
 static constexpr size_t log_files_to_keep = 10;
+static constexpr u64 maximum_daily_log_bytes = 64 * MiB;
 static constexpr auto log_file_extension = ".log"sv;
 
 Vector<ByteString> log_files_to_remove(Vector<ByteString> names, StringView file_to_keep, size_t files_to_keep)
@@ -50,6 +51,12 @@ static ErrorOr<void> append_standard_error_to(ByteString const& path)
     // NB: A handle that may only append has each write go to the end of the file as one step, so the processes that
     //     share the file don't write over each other.
     auto wide_path = TRY(to_wide_string(path));
+    WIN32_FILE_ATTRIBUTE_DATA attributes {};
+    if (GetFileAttributesExW(wide_path.data(), GetFileExInfoStandard, &attributes)) {
+        u64 size = (static_cast<u64>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+        if (size >= maximum_daily_log_bytes)
+            return {};
+    }
     auto* file = CreateFileW(wide_path.data(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return Error::from_windows_error();

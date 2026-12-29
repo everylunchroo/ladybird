@@ -276,6 +276,8 @@ static bool prepare_user_script(DOM::Document& document, ContentScriptsOfExtensi
 
 static bool extension_is_built_for_gecko(String const& api_bootstrap_json)
 {
+    if (!api_bootstrap_json.bytes_as_string_view().contains("gecko"sv))
+        return false;
     auto bootstrap = JsonValue::from_string(api_bootstrap_json);
     if (bootstrap.is_error() || !bootstrap.value().is_object())
         return false;

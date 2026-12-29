@@ -7,7 +7,7 @@
 //! A process that makes requests through the service, and what the UI process lets it make them for.
 
 use core::ffi::{c_char, c_int, c_long, c_void};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -177,8 +177,8 @@ pub struct Client {
     >,
     pub is_private: bool,
     local_connections: HttpConnections,
-    /// The multi handle that the WebSockets of the client connect in.
-    pub websocket_multi: Rc<Multi>,
+    /// The multi handle that the WebSockets of the client connect in, created lazily on first WebSocket.
+    websocket_multi: OnceCell<Rc<Multi>>,
     pub resolver: Rc<Resolver>,
     server: Weak<Server>,
     this: Weak<Client>,
@@ -242,7 +242,6 @@ impl Client {
         site_binding: RequestServer_SiteBinding,
         is_private: bool,
         local_connections: HttpConnections,
-        websocket_multi: Rc<Multi>,
         resolver: Rc<Resolver>,
         server: Weak<Server>,
     ) -> Rc<Self> {
@@ -256,7 +255,7 @@ impl Client {
             queued_host_probe: Cell::new(None),
             is_private,
             local_connections,
-            websocket_multi,
+            websocket_multi: OnceCell::new(),
             resolver,
             server,
             this: this.clone(),
@@ -729,9 +728,13 @@ impl Client {
             if !client.take_pending_websocket(websocket_id) {
                 return report_stopped_websocket(&server, client.id, &mut pending);
             }
+            let Some(websocket_multi) = client.websocket_multi(&server) else {
+                return report_stopped_websocket(&server, client.id, &mut pending);
+            };
             let websocket = WebSocket::open(
                 &server,
                 &client,
+                websocket_multi,
                 websocket_id,
                 OpenParameters {
                     url: pending.url,
@@ -994,6 +997,16 @@ impl Client {
             self.free_aia_fetch(server, fetch);
         }
         self.pending_aia_lookups.borrow_mut().clear();
+    }
+
+    pub fn websocket_multi(&self, server: &Server) -> Option<Rc<Multi>> {
+        if let Some(multi) = self.websocket_multi.get() {
+            return Some(multi.clone());
+        }
+        // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
+        let multi = server.make_multi(0)?;
+        let _ = self.websocket_multi.set(multi.clone());
+        Some(multi)
     }
 
     pub fn http_multi(

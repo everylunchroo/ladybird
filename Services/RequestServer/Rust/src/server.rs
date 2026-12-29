@@ -579,7 +579,7 @@ impl Server {
         }
     }
 
-    fn make_multi(&self, maximum_connections_per_host: c_long) -> Option<Rc<Multi>> {
+    pub(crate) fn make_multi(&self, maximum_connections_per_host: c_long) -> Option<Rc<Multi>> {
         let multi = Multi::new(maximum_connections_per_host, Some(self.event_loop_watch.clone()))?;
         let weak_server = self.this.clone();
         multi.set_on_done(move |done| {
@@ -685,13 +685,9 @@ impl request_server_control::Handler for Rc<Server> {
             ak::warnln!("RequestServer: Failed to take up the channel of a client: {error}");
             Misbehavior("Could not connect a new client")
         })?;
-        // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
         let connections = self
             .make_http_connections()
             .ok_or(Misbehavior("Could not create HTTP connections"))?;
-        let websocket_multi = self
-            .make_multi(0)
-            .ok_or(Misbehavior("Could not create the WebSocket multi handle"))?;
         let arrivals = self.arrivals.clone();
         let is_private = new_client.is_private == RequestServer_IsPrivate::Yes;
         if is_private {
@@ -706,7 +702,6 @@ impl request_server_control::Handler for Rc<Server> {
             new_client.site_binding,
             is_private,
             connections,
-            websocket_multi,
             self.resolver_for(is_private),
             self.this.clone(),
         );

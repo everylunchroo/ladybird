@@ -156,7 +156,7 @@ struct RequestServerOptions {
     // zero makes every process share it.
     size_t maximum_site_request_servers { NumericLimits<size_t>::max() };
     // How long a site's RequestServer is kept around once its last client is gone, in case the site is visited again.
-    AK::Duration idle_site_request_server_timeout { AK::Duration::from_seconds(60) };
+    AK::Duration idle_site_request_server_timeout { AK::Duration::from_seconds(15) };
 };
 
 enum class IsTestMode {

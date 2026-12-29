@@ -830,7 +830,10 @@ void hub_view_enqueue_key_event(View* view, u64 input_id, Arguments::ViewEnqueue
 void hub_view_enqueue_mouse_event(View* view, u64 input_id, Arguments::ViewEnqueueMouseEvent& arguments)
 {
     auto& event = arguments.event;
+    auto is_mouse_move = event.type == Web::MouseEvent::Type::MouseMove;
     enqueue_input_from_ui(*view, input_id, move(event));
+    if (!is_mouse_move)
+        view->push_state_to_ui();
 }
 
 void hub_view_enqueue_drag_event(View* view, u64 input_id, Arguments::ViewEnqueueDragEvent& arguments)

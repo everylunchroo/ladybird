@@ -55,6 +55,18 @@ macro_rules! view_commands {
             });
         }
     };
+    (@apply [enqueue_mouse_input] $handler:ident, $message:ident) => {
+        let view_id = $message.view_id;
+        if let Some(view) = $handler.browser.accepting_input(view_id) {
+            // MouseMove never mutates ViewState; hub_view_enqueue_mouse_event pushes state for other mouse events.
+            $message.apply(view);
+        } else {
+            $handler.post(events::ViewReleaseInput {
+                view_id,
+                input_id: $message.input_id,
+            });
+        }
+    };
     (@apply [$lookup:ident $(, $after:ident)?] $handler:ident, $message:ident) => {
         let id = $message.view_id;
         if let Some(view) = $handler.browser.$lookup(id) {
@@ -723,8 +735,11 @@ impl Handler for Rc<Service> {
 
     view_commands! { enqueue_input {
         view_enqueue_key_event => ViewEnqueueKeyEvent,
-        view_enqueue_mouse_event => ViewEnqueueMouseEvent,
         view_enqueue_drag_event => ViewEnqueueDragEvent,
+    }}
+
+    view_commands! { enqueue_mouse_input {
+        view_enqueue_mouse_event => ViewEnqueueMouseEvent,
     }}
 
     view_commands! { accepting_input, push_state {
