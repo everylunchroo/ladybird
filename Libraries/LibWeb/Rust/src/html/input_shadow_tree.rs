@@ -1013,14 +1013,17 @@ fn update_slider_shadow_tree_elements(main_thread: &mut MayRunScript<'_>, input:
         set_style(main_thread, track, style);
     }
 
+    let thumb_color = if is_disabled_form_control(main_thread, input) {
+        "GrayText"
+    } else {
+        "AccentColor"
+    };
+    if let Some(thumb) = parts.and_then(|parts| part(&parts.slider_thumb)) {
+        set_style(main_thread, thumb, &format!("background-color: {thumb_color};"));
+    }
+
     if let Some(progress) = parts.and_then(|parts| part(&parts.slider_progress_element)) {
-        let fill_color = if !is_native {
-            "transparent"
-        } else if is_disabled_form_control(main_thread, input) {
-            "GrayText"
-        } else {
-            "AccentColor"
-        };
+        let fill_color = if is_native { thumb_color } else { "transparent" };
         let style = format!(
             "inline-size: calc({position}% + {}px); background-color: {fill_color};",
             THUMB_WIDTH / 2.0 - thumb_offset
