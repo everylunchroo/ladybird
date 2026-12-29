@@ -86,11 +86,13 @@ ConnectionFromUI::ConnectionFromUI(FFI::Service const& service)
 ConnectionFromUI::~ConnectionFromUI()
 {
     WebView::ApplicationWebUI::set_callbacks({});
-    Application::settings().on_persist = nullptr;
-    Application::settings().on_private_host_settings_forgotten = nullptr;
-    auto& browser_process = Application::the().browser_process();
-    browser_process.on_new_tab = nullptr;
-    browser_process.on_new_window = nullptr;
+    if (WebView::Application::is_initialized()) {
+        Application::settings().on_persist = nullptr;
+        Application::settings().on_private_host_settings_forgotten = nullptr;
+        auto& browser_process = Application::the().browser_process();
+        browser_process.on_new_tab = nullptr;
+        browser_process.on_new_window = nullptr;
+    }
     WebView::ExtensionTabs::set_ui_tab_successor_handler({});
     WebView::ExtensionTabs::set_ui_window_request_handler({});
     WebView::ExtensionIdle::set_ui({});
