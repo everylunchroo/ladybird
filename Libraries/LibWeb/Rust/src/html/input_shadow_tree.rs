@@ -1013,8 +1013,15 @@ fn update_slider_shadow_tree_elements(main_thread: &mut MayRunScript<'_>, input:
         set_style(main_thread, track, style);
     }
 
+    // https://drafts.csswg.org/css-ui-4/#widget-accent
+    // The UA should use the specified accent-color to draw whichever parts of the element’s control(s) would have
+    // otherwise been styled with an accent color.
+    // NB: On an enabled native slider, these are the thumb and fill.
     let thumb_color = if is_disabled_form_control(main_thread, input) {
         "GrayText"
+    } else if is_native && let Some(style) = as_element(main_thread, input).installed_style() {
+        let color = style.computed_values().used_accent_color();
+        &format!("#{:06x}", color.0 & 0xff_ffff)
     } else {
         "AccentColor"
     };
