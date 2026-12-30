@@ -78,7 +78,8 @@ static JsonValue serialize_cookie(HTTP::Cookie::Cookie const& cookie)
     serialized_cookie.set("httpOnly"sv, cookie.http_only);
     if (cookie.persistent)
         serialized_cookie.set("expiry"sv, cookie.expiry_time.seconds_since_epoch()); // Must not be set if omitted when adding a cookie.
-    serialized_cookie.set("sameSite"sv, HTTP::Cookie::same_site_to_string(cookie.same_site));
+    if (cookie.same_site != HTTP::Cookie::SameSite::Default)
+        serialized_cookie.set("sameSite"sv, HTTP::Cookie::same_site_to_string(cookie.same_site));
 
     return serialized_cookie;
 }

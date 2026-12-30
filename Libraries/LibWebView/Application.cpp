@@ -4310,7 +4310,7 @@ static NonnullRefPtr<Core::Timer> load_page_for_screenshot_and_exit(Core::EventL
                 })
                 .when_rejected([&event_loop](auto const& error) {
                     warnln("Unable to take screenshot: {}", error);
-                    event_loop.quit(0);
+                    event_loop.quit(1);
                 });
         });
 
