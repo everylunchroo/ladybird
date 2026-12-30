@@ -666,6 +666,8 @@ QList<QKeySequence> BrowserWindow::window_shortcuts()
     for_each_tab_shortcut([&](auto const& key, auto) { shortcuts.append(key); });
 #if defined(AK_OS_MACOS)
     shortcuts.append(minimize_shortcut);
+#else
+    shortcuts.append(QKeySequence(Qt::Key_F11));
 #endif
     return shortcuts;
 }
@@ -682,6 +684,26 @@ void BrowserWindow::initialize_application_actions()
                 m_tabs_container->set_current_index(min(index.value_or(last), last));
         });
     });
+
+#if !defined(AK_OS_MACOS)
+    // F11 toggles browser fullscreen mode (#16169).
+    auto* fullscreen_shortcut = new QShortcut(QKeySequence(Qt::Key_F11), this, [this] {
+        if (page_is_fullscreen()) {
+            m_fullscreen_mode->exit_fullscreen();
+            return;
+        }
+        if (isFullScreen()) {
+            auto state = windowState() & ~Qt::WindowFullScreen;
+            if (m_window_was_maximized_before_page)
+                state |= Qt::WindowMaximized;
+            setWindowState(state);
+        } else {
+            m_window_was_maximized_before_page = isMaximized();
+            setWindowState(windowState() | Qt::WindowFullScreen);
+        }
+    });
+    fullscreen_shortcut->setAutoRepeat(false);
+#endif
 }
 
 void BrowserWindow::update_extension_shortcuts()
@@ -3314,6 +3336,15 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         return;
     }
 
+    auto const saved_position = Gfx::IntPoint { pos().x(), pos().y() };
+    auto const saved_size = Gfx::IntSize { width(), height() };
+    auto const saved_maximized = isMaximized();
+
+    // Hide the window immediately once close checks have passed so heavy tab/Hub teardown does not leave a blank,
+    // unresponsive window on screen (#16980).
+    if (isVisible())
+        hide();
+
     // Keep window values before a closing report can remove its last live tab from the Hub.
     RefPtr<SavedSessionValues> window_values;
     if (m_session_window_id.has_value() && m_is_private == WebView::IsPrivate::No)
@@ -3337,9 +3368,9 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
     if (m_is_private == WebView::IsPrivate::No) {
         if (m_is_popup_window == IsPopupWindow::No) {
             Application::settings().set_window_settings({
-                .position = Gfx::IntPoint { pos().x(), pos().y() },
-                .size = Gfx::IntSize { width(), height() },
-                .maximized = isMaximized(),
+                .position = saved_position,
+                .size = saved_size,
+                .maximized = saved_maximized,
             });
         }
     }

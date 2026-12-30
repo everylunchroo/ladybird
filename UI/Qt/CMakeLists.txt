@@ -354,6 +354,8 @@ create_ladybird_bundle(ladybird)
 
 if (WIN32)
     ladybird_windows_bin(ladybird MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird.manifest")
+    # Fork addition: embed multi-resolution application icon into ladybird.exe (#15972).
+    target_sources(ladybird PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Ladybird.rc")
     qt_generate_deploy_script(
         TARGET ladybird
         OUTPUT_SCRIPT ladybird_deploy_script

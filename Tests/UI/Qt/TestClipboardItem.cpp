@@ -7,6 +7,7 @@
 #include <LibTest/TestCase.h>
 #include <UI/Qt/Application.h>
 
+#include <QImage>
 #include <QMimeData>
 #include <QStringList>
 #include <QTemporaryFile>
@@ -331,4 +332,18 @@ TEST_CASE(empty_text_is_handed_over_once)
         return;
     EXPECT_EQ(representations[0].name, "text/plain"sv);
     EXPECT(representations[0].data.get<ByteString>().is_empty());
+}
+
+TEST_CASE(qt_image_offer_without_png_is_transcoded_to_png)
+{
+    QImage image(4, 4, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    QMimeData mime_data;
+    mime_data.setImageData(image);
+
+    auto item = Ladybird::clipboard_item_from_mime_data(mime_data);
+    auto png = item.system_clipboard_representations.first_matching([](auto const& rep) { return rep.name == "image/png"sv; });
+    VERIFY(png.has_value());
+    auto const& bytes = png->data.get<ByteString>();
+    EXPECT(bytes.starts_with("\x89PNG\r\n\x1a\n"sv));
 }

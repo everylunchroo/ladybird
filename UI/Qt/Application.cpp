@@ -135,6 +135,7 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QBuffer>
 #include <QClipboard>
 #include <QDesktopServices>
 #include <QDir>
@@ -145,6 +146,7 @@
 #include <QFileSystemWatcher>
 #include <QFont>
 #include <QFontDatabase>
+#include <QImage>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLocale>
@@ -3856,6 +3858,7 @@ Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData cons
 
     if (representations.is_empty()) {
         bool read_plain_text = false;
+        bool has_png = false;
 
         auto const formats = mime_data.formats();
         for (auto const& format : formats) {
@@ -3877,9 +3880,25 @@ Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData cons
             // Keep unsupported names so an async read still asks for confirmation when no format is supported.
             // An extra name tells is_clipboard_data_written_by() that the offer isn't the page's own clipboard write.
             ByteString data;
-            if (parsed_mime_type->essence().is_one_of("text/html"sv, "image/png"sv, Web::Clipboard::web_custom_data_format))
+            if (parsed_mime_type->essence().is_one_of("text/html"sv, "image/png"sv, Web::Clipboard::web_custom_data_format)) {
                 data = ak_byte_string_from_qbytearray(mime_data.data(format));
+                if (parsed_mime_type->essence() == "image/png"sv && !data.is_empty())
+                    has_png = true;
+                else if (parsed_mime_type->essence() == "text/html"sv && data.starts_with("Version:"sv) && mime_data.hasHtml())
+                    data = ak_byte_string_from_qbytearray(mime_data.html().toUtf8());
+            }
             representations.empend(move(mime_type), move(data));
+        }
+
+        // Windows Snipping Tool and native bitmap copies expose CF_DIB/CF_BITMAP via Qt's application/x-qt-image
+        // format without an image/png MIME entry; transcode to PNG on demand (#17232).
+        if (!has_png && formats.contains(QStringLiteral("application/x-qt-image"))) {
+            if (auto image = qvariant_cast<QImage>(mime_data.imageData()); !image.isNull()) {
+                QByteArray png_bytes;
+                QBuffer buffer(&png_bytes);
+                if (buffer.open(QIODevice::WriteOnly) && image.save(&buffer, "PNG") && !png_bytes.isEmpty())
+                    representations.empend("image/png"_string, ak_byte_string_from_qbytearray(png_bytes));
+            }
         }
     }
 
@@ -3890,8 +3909,21 @@ void Application::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item
 {
     auto* mime_data = new QMimeData();
     for (auto const& entry : item.system_clipboard_representations) {
-        if (auto const* data = entry.data.get_pointer<ByteString>())
-            mime_data->setData(qstring_from_ak_string(entry.name), qbytearray_from_ak_string(*data));
+        if (auto const* data = entry.data.get_pointer<ByteString>()) {
+            // Use Qt's typed setters for text/html/image so Windows populates CF_UNICODETEXT, CF_HTML, and CF_DIB (#20798).
+            if (entry.name == "text/plain"sv) {
+                mime_data->setText(qstring_from_ak_string(*data));
+            } else if (entry.name == "text/html"sv) {
+                mime_data->setHtml(qstring_from_ak_string(*data));
+            } else {
+                auto raw = qbytearray_from_ak_string(*data);
+                mime_data->setData(qstring_from_ak_string(entry.name), raw);
+                if (entry.name == "image/png"sv) {
+                    if (QImage image; image.loadFromData(raw, "PNG") && !image.isNull())
+                        mime_data->setImageData(image);
+                }
+            }
+        }
     }
 
     auto* clipboard = QGuiApplication::clipboard();
