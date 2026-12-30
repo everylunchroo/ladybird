@@ -71,6 +71,14 @@ public:
     // What a process ends with when it found ProcessDisposition::BrowserIsUnresponsive.
     static constexpr int unresponsive_browser_exit_status = 86;
 
+    enum class LiveUpdateTakeoverOutcome : u8 {
+        Accepted,
+        Rejected,
+        NoServer,
+        BrowserIsGone,
+        BrowserIsUnresponsive,
+    };
+
     BrowserProcess() = default;
     ~BrowserProcess();
 
@@ -94,13 +102,6 @@ public:
 
 private:
     void accept_transport(NonnullOwnPtr<IPC::Transport>);
-    enum class LiveUpdateTakeoverOutcome : u8 {
-        Accepted,
-        Rejected,
-        NoServer,
-        BrowserIsGone,
-        BrowserIsUnresponsive,
-    };
     struct HandoverResult {
         Handover handover { Handover::BrowserIsGone };
         // The process that was found to be the browser, which is not taken from the PID file alone.
