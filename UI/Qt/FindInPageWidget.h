@@ -8,6 +8,7 @@
 
 #include <AK/kmalloc.h>
 #include <LibWebView/Forward.h>
+#include <UI/Qt/LiveSessionState.h>
 #include <UI/Qt/WebContentView.h>
 
 #include <QCheckBox>
@@ -39,6 +40,11 @@ public:
     void focus_search_field();
     u64 session_id() const { return m_session_id; }
     void close_bar();
+
+    LiveFindInPageState capture_state() const;
+    void restore_state(LiveFindInPageState const&, bool trigger_search_now);
+    void rerun_search();
+    bool has_query() const { return m_find_text && !m_find_text->text().isEmpty(); }
 
     virtual ~FindInPageWidget() override;
 
@@ -72,6 +78,13 @@ private:
     bool m_is_updating_chrome_style { false };
     bool m_has_no_matches { false };
     bool m_keeps_query_on_focus { false };
+    bool m_suppress_select_all_on_focus { false };
+    struct RestoredSelection {
+        int cursor_position { 0 };
+        int selection_start { -1 };
+        int selection_length { 0 };
+    };
+    Optional<RestoredSelection> m_restored_focus_selection;
     u64 m_session_id { 0 };
     u64 m_selected_text_request_id { 0 };
     // The bar slides down this far into place as it opens.

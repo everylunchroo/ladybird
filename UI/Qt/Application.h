@@ -29,6 +29,7 @@
 #include <LibWebView/UpdateCheck.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/HubConnection.h>
+#include <UI/Qt/LiveSessionState.h>
 #include <UI/Qt/UpdateInstaller.h>
 
 #include <QApplication>
@@ -63,6 +64,8 @@ struct WindowConfiguration {
     Optional<Web::DevicePixels> width {};
     Optional<Web::DevicePixels> height {};
     Optional<bool> maximized {};
+    Optional<bool> minimized {};
+    Optional<bool> user_fullscreen {};
     bool allow_scripts_to_close_initial_tabs { false };
 };
 
@@ -289,7 +292,7 @@ private:
 
     explicit Application();
 
-    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow, RestoredSessionWindow const* = nullptr);
+    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow, RestoredSessionWindow const* = nullptr, Optional<LiveSessionSnapshot> const& live_session = {});
     ExtensionWindow& open_extension_window(URL::URL const&, String const& extension_name, WindowConfiguration const&);
 
     // The page settings the Hub had in effect when this process started.
@@ -467,6 +470,10 @@ private:
 #endif
     OwnPtr<SessionStore> m_session_store;
     OwnPtr<SessionStore> m_private_session_store;
+    ByteString m_data_directory;
+    Optional<LiveSessionSnapshot> m_pending_live_session_state;
+    bool m_live_session_capture_in_progress { false };
+    bool m_live_session_capture_complete { false };
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
     OwnPtr<WebView::BookmarkStore> m_bookmark_store;

@@ -1490,9 +1490,16 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
 static void show_in_front(HubWindow& window, WindowConfiguration const& configuration)
 {
     auto& widget = window.widget();
+    if (configuration.minimized == true) {
+        widget.showMinimized();
+        return;
+    }
+
     close_popups_of_other_windows(widget);
 
-    if (configuration.maximized == true)
+    if (configuration.user_fullscreen == true)
+        widget.showFullScreen();
+    else if (configuration.maximized == true)
         widget.showMaximized();
     else
         widget.show();
@@ -1501,7 +1508,7 @@ static void show_in_front(HubWindow& window, WindowConfiguration const& configur
     widget.raise();
 }
 
-void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window, RestoredSessionWindow const* restored)
+void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window, RestoredSessionWindow const* restored, Optional<LiveSessionSnapshot> const& live_session)
 {
     set_active_window(window);
     QObject::connect(&window, &QObject::destroyed, m_application.ptr(), [this, window = &window] {
@@ -1511,7 +1518,7 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
 
     window.set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
     if (restored)
-        window.restore_tabs(restored->tabs, restored->active_tab_index);
+        window.restore_tabs(restored->tabs, restored->active_tab_index, live_session);
     if (show_window == ShowWindow::Yes) {
         show_in_front(window, configuration);
 
@@ -1541,6 +1548,7 @@ SessionLaunchPolicy Application::launch_restore_policy() const
 
 void Application::create_session_store(ByteString const& data_directory, bool persists_sessions)
 {
+    m_data_directory = data_directory;
     auto session_store = [&]() -> ErrorOr<NonnullOwnPtr<SessionStore>> {
         if (!persists_sessions)
             return SessionStore::create();
@@ -1556,6 +1564,13 @@ void Application::create_session_store(ByteString const& data_directory, bool pe
         m_session_store = SessionStore::create();
     } else {
         m_session_store = session_store.release_value();
+    }
+
+    if (persists_sessions && m_session_store->is_persistent()) {
+        m_pending_live_session_state = LiveSessionState::load_and_consume(
+            data_directory,
+            m_session_store->follows_restart(),
+            Application::settings().restore_previous_session());
     }
 
     m_session_store->on_closed_units_changed = [this] {
@@ -1703,6 +1718,12 @@ void Application::quit_for_signal()
     // NB: QApplication::quit() would ask the windows to close first, which their pages may refuse. A signal does not
     //     wait for them, so this ends the event loop directly.
     m_quit_is_finishing = true;
+    if (m_session_store && m_session_store->is_persistent() && !m_data_directory.is_empty()
+        && (m_restart != Restart::None || Application::settings().restore_previous_session())) {
+        auto snapshot = LiveSessionState::capture_all_windows_sync(m_restart != Restart::None);
+        if (auto result = LiveSessionState::save(m_data_directory, snapshot, false); result.is_error())
+            dbgln("Unable to save LiveSessionState sidecar on signal: {}", result.error());
+    }
     session_store(WebView::IsPrivate::No).application_quitting();
     Core::EventLoop::current().quit(0);
 }
@@ -1730,6 +1751,7 @@ static WindowConfiguration window_configuration_for(SessionWindowGeometry const&
 BrowserWindow* Application::restore_previous_session(WindowConfiguration const& frontmost_window_configuration)
 {
     auto plan = session_store(WebView::IsPrivate::No).take_launch_plan();
+    auto live_session = move(m_pending_live_session_state);
 
     BrowserWindow* frontmost_window = nullptr;
     for (size_t i = 0; i < plan.size(); ++i) {
@@ -1739,8 +1761,25 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
             ? window_configuration_for(*restored.geometry)
             : (i == plan.size() - 1 ? frontmost_window_configuration : configuration_for_new_window());
 
+        Optional<LiveWindowState const&> live_window;
+        if (live_session.has_value()) {
+            if (auto it = live_session->windows.find(restored.window_id); it != live_session->windows.end())
+                live_window = it->value;
+        }
+        if (live_window.has_value()) {
+            configuration.minimized = live_window->minimized;
+            configuration.user_fullscreen = live_window->user_fullscreen;
+        }
+
         auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
-        present_window(*window, configuration, ShowWindow::Yes, &restored);
+        if (live_window.has_value()) {
+            window->set_sidebar_expanded(live_window->sidebar_expanded);
+            if (live_window->active_extension_side_panel_id.has_value())
+                window->set_pending_restored_extension_side_panel(*live_window->active_extension_side_panel_id);
+        }
+        present_window(*window, configuration, ShowWindow::Yes, &restored, live_session);
+        if (live_window.has_value() && live_window->always_on_top)
+            window->set_always_on_top_restored(true);
         frontmost_window = window;
     }
     return frontmost_window;
@@ -2211,6 +2250,9 @@ bool Application::ask_windows_yet_to_agree_to_quit(bool recheck_documents)
 
 void Application::finish_quit()
 {
+    if (m_quit_is_finishing)
+        return;
+
     // A window can open while the quit asks the others, so any window that hasn't agreed yet gets asked before anything
     // closes.
     if (ask_windows_yet_to_agree_to_quit())
@@ -2242,6 +2284,25 @@ void Application::finish_quit()
         return;
     }
 
+    auto should_capture_live_session = m_session_store
+        && m_session_store->is_persistent()
+        && !m_data_directory.is_empty()
+        && (m_restart != Restart::None || Application::settings().restore_previous_session());
+    if (should_capture_live_session && !m_live_session_capture_complete) {
+        if (m_live_session_capture_in_progress)
+            return;
+        m_live_session_capture_in_progress = true;
+        auto is_restart = m_restart != Restart::None;
+        LiveSessionState::capture_all_windows_async(m_data_directory, is_restart, false, [this] {
+            m_live_session_capture_in_progress = false;
+            m_live_session_capture_complete = true;
+            if (!m_quit_in_progress || m_quit_is_finishing)
+                return;
+            finish_quit();
+        });
+        return;
+    }
+
     m_stop_downloads_for_quit();
 
     // The session store hears of the quit only once every window has agreed, so a canceled quit never reaches it. In
@@ -2260,6 +2321,8 @@ void Application::finish_quit()
 void Application::cancel_quit()
 {
     m_quit_in_progress = false;
+    m_live_session_capture_in_progress = false;
+    m_live_session_capture_complete = false;
     m_stop_downloads_for_quit = {};
     // Once Sparkle has installed an update, it relaunches Ladybird whenever Ladybird next quits. A canceled quit calls
     // off every other restart. A running installer times out by itself if Ladybird stays open.

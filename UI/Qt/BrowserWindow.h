@@ -210,6 +210,8 @@ public:
     void update_extension_side_panel_header();
     void set_extension_side_panel_visible(ExtensionSidePanel&, bool);
     void close_extension_side_panel(ExtensionSidePanel&);
+    Optional<String> active_extension_side_panel_id() const;
+    void set_pending_restored_extension_side_panel(String extension_id);
     TabWidget& tab_widget() const { return *m_tabs_container; }
     WindowToolbar& toolbar() const { return m_tabs_container->toolbar(); }
     BookmarksBar& bookmarks_bar() const { return m_tabs_container->bookmarks_bar(); }
@@ -241,7 +243,7 @@ public:
     void open_history_entry_in_new_tab(Tab&, int delta, Web::HTML::ActivateTab);
     void update_tab_audio_button(Tab&);
     // Opens a window's restored tabs, keeping the session rows the store re-adopted for them.
-    void restore_tabs(Vector<RestoredSessionTab> const&, i64 active_tab_index);
+    void restore_tabs(Vector<RestoredSessionTab> const&, i64 active_tab_index, Optional<LiveSessionSnapshot> const& live_session = {});
     Optional<u64> restore_closed_session_for_extension(RecentlyClosedSessionUnit const&, Function<void(Optional<SessionWindowGeometry> const&)> const& present);
     Tab* current_tab() const { return m_current_tab; }
 
@@ -287,7 +289,11 @@ public:
 
     void update_tabs_display();
     bool is_sidebar_expanded() const { return m_sidebar_expanded; }
+    void set_sidebar_expanded(bool);
     void toggle_sidebar();
+    bool is_user_fullscreen() const;
+    bool is_always_on_top() const;
+    void set_always_on_top_restored(bool);
 
     void rebuild_bookmarks_menu();
     enum class DetachedWindowFollowsPointer : bool {
@@ -370,7 +376,8 @@ private:
     virtual void appearance_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
-    Tab& create_restored_tab(RestoredSessionTab const&, int index, bool defer);
+    Tab& create_restored_tab(RestoredSessionTab const&, int index, bool defer, Optional<LiveTabState> live_tab_state = {});
+    void try_restore_extension_side_panel();
     Tab& insert_new_tab(Tab&, Web::HTML::ActivateTab, TabLocation, Optional<SessionStore::ReopenedTab>);
     void initialize_tab(Tab*, Optional<SessionStore::ReopenedTab> = {});
     void initialize_tab_view(Tab*);
@@ -439,6 +446,7 @@ private:
 
     TabWidget* m_tabs_container { nullptr };
     HashMap<u64, ExtensionSidePanel*> m_extension_side_panels;
+    Optional<String> m_pending_restored_extension_side_panel_id;
     Vector<QShortcut*> m_extension_shortcuts;
     HashTable<String> m_extension_digit_shortcuts;
     Tab* m_current_tab { nullptr };

@@ -73,6 +73,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QSurfaceFormat>
 #include <QTabBar>
 #include <QTimer>
@@ -891,6 +892,15 @@ void BrowserWindow::update_tabs_display()
     m_tabs_container->tab_bar()->set_horizontal_tab_min_width_preset(settings.horizontal_tab_min_width_preset);
 }
 
+void BrowserWindow::set_sidebar_expanded(bool expanded)
+{
+    if (m_sidebar_expanded == expanded)
+        return;
+    m_sidebar_expanded = expanded;
+    m_tabs_container->set_vertical_tabs_expanded(m_sidebar_expanded);
+    Application::the().update_vertical_tabs_action();
+}
+
 void BrowserWindow::toggle_sidebar()
 {
     m_sidebar_expanded = !m_sidebar_expanded;
@@ -900,6 +910,28 @@ void BrowserWindow::toggle_sidebar()
     auto tab_settings = Application::settings().tab_settings();
     tab_settings.vertical_tabs_expanded = m_sidebar_expanded;
     Application::settings().set_tab_settings(tab_settings);
+}
+
+bool BrowserWindow::is_user_fullscreen() const
+{
+    if (m_fullscreen_mode && m_fullscreen_mode->is_api_fullscreen())
+        return m_window_was_fullscreen_before_page;
+    return isFullScreen();
+}
+
+bool BrowserWindow::is_always_on_top() const
+{
+    return windowFlags().testFlag(Qt::WindowStaysOnTopHint)
+        || (m_always_on_top_action && m_always_on_top_action->isChecked());
+}
+
+void BrowserWindow::set_always_on_top_restored(bool always_on_top)
+{
+    if (m_always_on_top_action) {
+        QSignalBlocker blocker(m_always_on_top_action);
+        m_always_on_top_action->setChecked(always_on_top);
+    }
+    set_always_on_top(always_on_top);
 }
 
 void BrowserWindow::rebuild_bookmarks_menu()
@@ -997,18 +1029,26 @@ void BrowserWindow::open_history_entry_in_new_tab(Tab& source_tab, int delta, We
         duplicate_tab(source_tab, activate_tab, *step);
 }
 
-void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 active_tab_index)
+void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 active_tab_index, Optional<LiveSessionSnapshot> const& live_session)
 {
     if (tabs.is_empty())
         return;
 
+    auto live_state_for_tab = [&](SessionTabId tab_id) -> Optional<LiveTabState> {
+        if (!live_session.has_value())
+            return {};
+        if (auto it = live_session->tabs.find(tab_id); it != live_session->tabs.end())
+            return it->value;
+        return {};
+    };
+
     // The first tab a strip gets becomes its current tab, so the active tab goes in first, at what's then index 0, and
     // every other tab goes in around it at its own index.
     auto active_index = static_cast<size_t>(clamp<i64>(active_tab_index, 0, static_cast<i64>(tabs.size()) - 1));
-    create_restored_tab(tabs[active_index], 0, false);
+    create_restored_tab(tabs[active_index], 0, false, live_state_for_tab(tabs[active_index].tab_id));
     for (size_t i = 0; i < tabs.size(); ++i) {
         if (i != active_index)
-            create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned);
+            create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned, live_state_for_tab(tabs[i].tab_id));
     }
 }
 
@@ -1038,7 +1078,7 @@ QIcon BrowserWindow::favicon_for_unloaded_tab(URL::URL const& url, Optional<WebV
     return favicon_from_png(favicon_png->bytes(), TAB_ICON_SIZE);
 }
 
-Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int index, bool defer)
+Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int index, bool defer, Optional<LiveTabState> live_tab_state)
 {
     if (defer) {
         // Until the tab loads, it shows what browsing history knows about its page.
@@ -1051,6 +1091,7 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
             .history = {},
             .discarded_tab_state_id = {},
             .first_load = {},
+            .pending_live_state = AK::move(live_tab_state),
         };
         auto* tab = new Tab(this, AK::move(deferred_tab));
         tab->set_pinned(restored.pinned);
@@ -1074,6 +1115,9 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
     auto history = session().load_tab_history(restored.tab_id);
     if (!history.has_value() || tab->view().restore_session_history_from_snapshot(history.release_value()).is_error())
         tab->navigate(restored.url);
+
+    if (live_tab_state.has_value())
+        tab->apply_live_tab_state(live_tab_state.release_value());
     return *tab;
 }
 
@@ -1777,6 +1821,14 @@ void BrowserWindow::discard_tab(Tab& tab, u64 generation)
         return;
     }
 
+    LiveTabState carried_chrome_state;
+    carried_chrome_state.tab_id = *tab.session_tab_id();
+    carried_chrome_state.zoom_level = tab.view().zoom_level();
+    carried_chrome_state.zoom_is_per_tab = tab.view().zoom_is_per_tab();
+    carried_chrome_state.muted = tab.view().page_mute_state() == Web::HTML::MuteState::Muted;
+    carried_chrome_state.last_mute_extension_id = tab.view().last_mute_extension_id();
+    carried_chrome_state.find_in_page = tab.capture_find_in_page_state();
+
     DeferredTab deferred_tab {
         .session_tab_id = *tab.session_tab_id(),
         .url = tab.url(),
@@ -1787,6 +1839,7 @@ void BrowserWindow::discard_tab(Tab& tab, u64 generation)
         .allow_scripts_to_close = tab.view().allows_scripts_to_close(),
         .first_load = {},
         .extension_values = keep_tab_values(tab),
+        .pending_live_state = AK::move(carried_chrome_state),
     };
     auto* discarded_tab = new Tab(this, AK::move(deferred_tab));
     discarded_tab->set_needs_attention(tab.needs_attention());
@@ -2953,8 +3006,47 @@ void BrowserWindow::set_extension_side_panel_visible(ExtensionSidePanel& panel, 
     }
 }
 
+Optional<String> BrowserWindow::active_extension_side_panel_id() const
+{
+    if (auto* panel = m_tabs_container->extension_side_panel())
+        return panel->extension_id();
+    return {};
+}
+
+void BrowserWindow::set_pending_restored_extension_side_panel(String extension_id)
+{
+    m_pending_restored_extension_side_panel_id = AK::move(extension_id);
+    try_restore_extension_side_panel();
+}
+
+void BrowserWindow::try_restore_extension_side_panel()
+{
+    if (!m_pending_restored_extension_side_panel_id.has_value() || !m_current_tab || !m_current_tab->is_loaded() || m_current_tab->view().view_id() == 0)
+        return;
+    if (m_tabs_container->extension_side_panel()) {
+        m_pending_restored_extension_side_panel_id.clear();
+        return;
+    }
+
+    auto const& target_id = *m_pending_restored_extension_side_panel_id;
+    bool has_sidebar = false;
+    for (auto const& action : extension_actions()) {
+        if (action.extension_id == target_id && action.is_sidebar) {
+            has_sidebar = true;
+            break;
+        }
+    }
+    if (!has_sidebar)
+        return;
+
+    auto extension_id = m_pending_restored_extension_side_panel_id.release_value();
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_extension_action_clicked(m_current_tab->view().view_id(), extension_id, true);
+}
+
 void BrowserWindow::update_extension_side_panel_header()
 {
+    try_restore_extension_side_panel();
     auto* panel = m_tabs_container->extension_side_panel();
     if (!panel)
         return;

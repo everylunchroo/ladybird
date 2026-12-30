@@ -18,6 +18,7 @@
 #include <QPointer>
 #include <QString>
 #include <QTextLayout>
+#include <UI/Qt/LiveSessionState.h>
 #include <UI/Qt/NativeTextEditingLineEdit.h>
 
 class QAction;
@@ -84,6 +85,8 @@ public:
     void show_autocomplete();
     void park_editing_session();
     bool has_parked_editing_session() const { return m_parked_editing_session.has_value(); }
+    Optional<LiveLocationEditState> capture_editing_state() const;
+    void restore_editing_state(LiveLocationEditState const&);
     void copy_selected_text();
     void cut_selected_text();
     // Shows the focus ring of a focused field at once, rather than fading it in, as the focus moves to it from another
@@ -206,6 +209,10 @@ private:
         int selection_length { 0 };
     };
     Optional<ParkedEditingSession> m_parked_editing_session;
+    Optional<ParkedEditingSession> m_restored_focus_selection;
+    bool m_suppress_select_all_on_focus { false };
+    bool m_preserve_restored_text_on_next_url { false };
+    u64 m_select_all_generation { 0 };
     bool m_has_user_edited_text { false };
     bool m_url_changed_under_edited_text { false };
     bool m_is_updating_chrome_style { false };

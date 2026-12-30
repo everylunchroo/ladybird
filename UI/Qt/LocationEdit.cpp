@@ -1014,10 +1014,118 @@ void LocationEdit::park_editing_session()
     };
 }
 
+static void apply_restored_line_edit_selection(QLineEdit& edit, int cursor_position, int selection_start, int selection_length)
+{
+    auto length = static_cast<int>(edit.text().length());
+    auto clamped_cursor = clamp(cursor_position, 0, length);
+    if (selection_length > 0 && selection_start >= 0 && selection_start < length) {
+        auto clamped_length = min(selection_length, length - selection_start);
+        if (clamped_cursor == selection_start)
+            edit.setSelection(selection_start + clamped_length, -clamped_length);
+        else
+            edit.setSelection(selection_start, clamped_length);
+        return;
+    }
+    edit.deselect();
+    edit.setCursorPosition(clamped_cursor);
+}
+
+Optional<LiveLocationEditState> LocationEdit::capture_editing_state() const
+{
+    auto is_focused = hasFocus() || (!isActiveWindow() && window() && window()->focusWidget() == this);
+    auto is_parked = m_parked_editing_session.has_value();
+    if (!is_focused && !is_parked && !m_has_user_edited_text && !m_url_is_hidden)
+        return {};
+
+    LiveLocationEditState state;
+    state.text = ak_string_from_qstring(text());
+    state.has_user_edited_text = m_has_user_edited_text;
+    state.focused = is_focused;
+    state.parked = is_parked;
+    state.url_is_hidden = m_url_is_hidden;
+    if (is_parked) {
+        state.cursor_position = m_parked_editing_session->cursor_position;
+        state.selection_start = m_parked_editing_session->selection_start;
+        state.selection_length = m_parked_editing_session->selection_length;
+    } else {
+        state.cursor_position = cursorPosition();
+        state.selection_start = selectionStart();
+        state.selection_length = static_cast<int>(selectedText().length());
+    }
+    return state;
+}
+
+void LocationEdit::restore_editing_state(LiveLocationEditState const& state)
+{
+    ++m_select_all_generation;
+    m_parked_editing_session.clear();
+    m_restored_focus_selection.clear();
+    m_suppress_select_all_on_focus = false;
+    m_preserve_restored_text_on_next_url = false;
+    m_should_show_full_url_on_mouse_release = false;
+
+    set_url_is_hidden(state.url_is_hidden);
+    auto restored_text = qstring_from_ak_string(state.text);
+    setText(restored_text);
+    m_has_user_edited_text = state.has_user_edited_text;
+    m_url_changed_under_edited_text = false;
+
+    auto length = static_cast<int>(restored_text.length());
+    auto clamped_cursor = clamp(state.cursor_position, 0, length);
+    auto clamped_sel_start = state.selection_length > 0 && state.selection_start >= 0 && state.selection_start < length
+        ? state.selection_start
+        : -1;
+    auto clamped_sel_length = clamped_sel_start >= 0
+        ? min(state.selection_length, length - clamped_sel_start)
+        : 0;
+    ParkedEditingSession selection {
+        .cursor_position = clamped_cursor,
+        .selection_start = clamped_sel_start,
+        .selection_length = clamped_sel_length,
+    };
+
+    apply_restored_line_edit_selection(*this, selection.cursor_position, selection.selection_start, selection.selection_length);
+
+    if (state.parked) {
+        m_omnibox.begin_editing(state.text);
+        m_omnibox.set_suspended(true);
+        m_parked_editing_session = selection;
+        highlight_location();
+        update_location_icon();
+        return;
+    }
+
+    if (state.focused) {
+        m_omnibox.begin_editing(state.text);
+        if (!isVisible())
+            m_omnibox.set_suspended(true);
+        if (!hasFocus()) {
+            m_restored_focus_selection = selection;
+            m_suppress_select_all_on_focus = true;
+            setFocus(Qt::OtherFocusReason);
+            // If the widget is already inside a visible window, setFocus() fired focusInEvent() synchronously.
+            // Re-apply the exact caret/selection either way so mid-typing resumes at the exact position.
+            apply_restored_line_edit_selection(*this, selection.cursor_position, selection.selection_start, selection.selection_length);
+        } else {
+            m_omnibox.set_suspended(false);
+            highlight_location();
+            show_focus_ring();
+        }
+        return;
+    }
+
+    if (state.has_user_edited_text)
+        m_preserve_restored_text_on_next_url = true;
+    highlight_location();
+    update_location_icon();
+}
+
 void LocationEdit::focusInEvent(QFocusEvent* event)
 {
     if (auto parked = m_parked_editing_session; parked.has_value()) {
         m_parked_editing_session.clear();
+        m_restored_focus_selection.clear();
+        m_suppress_select_all_on_focus = false;
         NativeTextEditingLineEdit::focusInEvent(event);
 
         // Restore the selection with the cursor at the end it was on.
@@ -1045,6 +1153,21 @@ void LocationEdit::focusInEvent(QFocusEvent* event)
         return;
     }
 
+    if (auto restored = m_restored_focus_selection; restored.has_value()) {
+        m_restored_focus_selection.clear();
+        m_suppress_select_all_on_focus = false;
+        ++m_select_all_generation;
+        NativeTextEditingLineEdit::focusInEvent(event);
+        if (!m_omnibox.is_editing())
+            m_omnibox.begin_editing(ak_string_from_qstring(text()));
+        else
+            m_omnibox.set_suspended(false);
+        apply_restored_line_edit_selection(*this, restored->cursor_position, restored->selection_start, restored->selection_length);
+        highlight_location();
+        show_focus_ring();
+        return;
+    }
+
     auto should_defer_full_url = event->reason() == Qt::MouseFocusReason
         && m_url.has_value()
         && text() == display_url();
@@ -1062,9 +1185,10 @@ void LocationEdit::focusInEvent(QFocusEvent* event)
     highlight_location();
     show_focus_ring();
 
-    if (!should_defer_full_url) {
-        QTimer::singleShot(0, this, [this] {
-            if (hasFocus())
+    if (!should_defer_full_url && !exchange(m_suppress_select_all_on_focus, false)) {
+        auto generation = ++m_select_all_generation;
+        QTimer::singleShot(0, this, [this, generation] {
+            if (hasFocus() && m_select_all_generation == generation)
                 selectAll();
         });
     }
@@ -1076,6 +1200,10 @@ void LocationEdit::focusOutEvent(QFocusEvent* event)
 
     if (m_parked_editing_session.has_value())
         return;
+
+    m_restored_focus_selection.clear();
+    m_suppress_select_all_on_focus = false;
+    m_preserve_restored_text_on_next_url = false;
 
     // A popup (for example the context menu) borrows focus without ending the editing session; late
     // suggestion deliveries must not rewrite the text or raise the suggestion popup while it is open.
@@ -1815,7 +1943,7 @@ void LocationEdit::set_url(Optional<URL::URL> url)
     // NB: The text can also be a completion of what the user typed. There's no editing session in an inactive window.
     auto user_input = m_omnibox.is_editing() ? qstring_from_ak_string(m_omnibox.query()) : text();
     auto is_in_use = m_omnibox.is_editing() || (!isActiveWindow() && window()->focusWidget() == this);
-    auto keeps_text = is_in_use && m_has_user_edited_text
+    auto keeps_text = (is_in_use || exchange(m_preserve_restored_text_on_next_url, false)) && m_has_user_edited_text
         && (m_url_is_hidden || m_url_changed_under_edited_text || !m_url.has_value() || user_input != editing_url());
     m_url = AK::move(url);
 
@@ -1906,6 +2034,9 @@ QString LocationEdit::serialized_url() const
 
 void LocationEdit::text_was_edited()
 {
+    m_restored_focus_selection.clear();
+    m_suppress_select_all_on_focus = false;
+    m_preserve_restored_text_on_next_url = false;
     m_has_user_edited_text = true;
 
     bool cursor_at_end = !hasSelectedText() && cursorPosition() == text().length();

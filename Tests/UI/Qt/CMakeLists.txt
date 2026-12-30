@@ -53,6 +53,7 @@ set(TEST_SOURCES
     TestJavaScriptDialog.cpp
     TestKeyEventModifiers.cpp
     TestLadybirdMenu.cpp
+    TestLiveSessionState.cpp
     TestLocationEdit.cpp
     TestNativeTextEditingLineEdit.cpp
     TestNativeWindowContainerFocus.cpp

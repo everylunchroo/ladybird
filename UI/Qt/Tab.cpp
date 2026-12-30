@@ -642,6 +642,9 @@ void Tab::create_tab_context_menu()
 // The window's toolbar can hold the address field while the tab goes away with the window.
 Tab::~Tab()
 {
+    m_pending_live_dom_state.clear();
+    m_pending_find_in_page_rerun = false;
+    m_live_session_restore_listener.clear();
     if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
         WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
     if (m_deferred_tab.has_value()) {
@@ -669,6 +672,7 @@ void Tab::ensure_loaded()
     auto history = AK::move(m_deferred_tab->history);
     auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
     auto first_load = AK::move(m_deferred_tab->first_load);
+    auto pending_live_state = AK::move(m_deferred_tab->pending_live_state);
     initialize({}, { .extension_values = AK::move(m_deferred_tab->extension_values) });
     if (m_deferred_tab->allow_scripts_to_close)
         view().allow_scripts_to_close();
@@ -702,6 +706,9 @@ void Tab::ensure_loaded()
         history = m_window->session().load_tab_history(*m_session_tab_id);
     if (!history.has_value() || view().restore_session_history_from_snapshot(history.release_value()).is_error())
         navigate(deferred_url);
+
+    if (pending_live_state.has_value())
+        apply_live_tab_state(pending_live_state.release_value());
 }
 
 URL::URL Tab::url() const
@@ -828,6 +835,7 @@ void Tab::navigate(URL::URL const& url)
 
 void Tab::did_start_user_navigation()
 {
+    cancel_pending_live_dom_restore();
     view().cancel_external_url_from_address_bar();
     dismiss_location_bar_notification();
     m_single_word_search.clear();
@@ -1504,6 +1512,95 @@ void Tab::find_previous()
 void Tab::find_next()
 {
     ensure_find_in_page().find_next();
+}
+
+Optional<LiveFindInPageState> Tab::capture_find_in_page_state() const
+{
+    if (!m_find_in_page)
+        return {};
+    auto state = m_find_in_page->capture_state();
+    if (!state.open && state.query.is_empty())
+        return {};
+    return state;
+}
+
+void Tab::cancel_pending_live_dom_restore()
+{
+    m_pending_live_dom_state.clear();
+    m_pending_find_in_page_rerun = false;
+    if (auto listener_id = m_live_session_restore_listener; listener_id.has_value()) {
+        m_live_session_restore_listener.clear();
+        if (is_loaded()) {
+            QTimer::singleShot(0, this, [this, id = *listener_id] {
+                if (is_loaded())
+                    view().remove_navigation_listener(id);
+            });
+        }
+    }
+}
+
+void Tab::apply_live_tab_state(LiveTabState state)
+{
+    if (!is_loaded())
+        return;
+
+    cancel_pending_live_dom_restore();
+
+    if (state.zoom_is_per_tab || state.zoom_level != 1.0)
+        view().set_zoom_state(state.zoom_level, state.zoom_is_per_tab);
+
+    if (state.muted)
+        view().set_page_mute_state(Web::HTML::MuteState::Muted, state.last_mute_extension_id);
+
+    if (state.location_edit.has_value())
+        m_location_edit->restore_editing_state(*state.location_edit);
+
+    bool should_rerun_find_on_load = false;
+    if (state.find_in_page.has_value() && (state.find_in_page->open || !state.find_in_page->query.is_empty())) {
+        bool page_ready = !view().is_loading() && !view().deferred_first_load().has_value() && view().url() != URL::about_blank();
+        ensure_find_in_page().restore_state(*state.find_in_page, page_ready);
+        should_rerun_find_on_load = state.find_in_page->open && !state.find_in_page->query.is_empty() && !page_ready;
+    }
+
+    if (!state.dom_state.has_value() && !should_rerun_find_on_load)
+        return;
+
+    m_pending_live_dom_state = AK::move(state.dom_state);
+    m_pending_find_in_page_rerun = should_rerun_find_on_load;
+
+    WebView::ViewImplementation::NavigationListener listener;
+    listener.on_load_finish = [this](URL::URL const& loaded_url) {
+        if (loaded_url == URL::about_blank()
+            && ((m_pending_live_dom_state.has_value() && m_pending_live_dom_state->url != URL::about_blank())
+                || (m_pending_find_in_page_rerun && url() != URL::about_blank()))) {
+            return;
+        }
+
+        auto rerun_find = exchange(m_pending_find_in_page_rerun, false);
+        Optional<LivePageDOMState> dom_state;
+        if (m_pending_live_dom_state.has_value())
+            dom_state = m_pending_live_dom_state.release_value();
+
+        if (auto listener_id = m_live_session_restore_listener; listener_id.has_value()) {
+            m_live_session_restore_listener.clear();
+            QTimer::singleShot(0, this, [this, id = *listener_id] {
+                if (is_loaded())
+                    view().remove_navigation_listener(id);
+            });
+        }
+
+        if (rerun_find && m_find_in_page && m_find_in_page->isVisible() && m_find_in_page->has_query())
+            m_find_in_page->rerun_search();
+
+        if (dom_state.has_value()
+            && !dom_state->origin.is_opaque()
+            && loaded_url.scheme().is_one_of("http"sv, "https"sv, "file"sv)
+            && loaded_url.origin().is_same_origin(dom_state->origin)
+            && loaded_url.serialize_path() == dom_state->url.serialize_path()) {
+            view().restore_live_page_state(dom_state->origin, dom_state->url, dom_state->state_json);
+        }
+    };
+    m_live_session_restore_listener = view().add_navigation_listener(AK::move(listener));
 }
 
 bool Tab::has_pending_close_request() const

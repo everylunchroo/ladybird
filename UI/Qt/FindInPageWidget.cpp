@@ -29,6 +29,7 @@
 #include <QLabel>
 #include <QPainter>
 #include <QPointer>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QVariantAnimation>
 #include <QWindow>
@@ -188,6 +189,8 @@ void FindInPageWidget::focus_search_field()
 
 void FindInPageWidget::reposition()
 {
+    if (!m_content_view || !m_tab)
+        return;
     auto view_top_right = m_content_view->mapTo(m_tab, QPoint(m_content_view->width(), 0));
     auto position = QPoint(view_top_right.x() - PAGE_EDGE_INSET - BAR_WIDTH, view_top_right.y() + PAGE_TOP_INSET + qRound(m_opening_offset));
     if (pos() != position)
@@ -222,8 +225,93 @@ void FindInPageWidget::find_text_changed()
     if (query.is_empty())
         set_has_no_matches(false);
 
+    if (!m_content_view)
+        return;
+
     auto case_sensitive = m_match_case->isChecked() ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive;
     m_content_view->find_in_page(query, case_sensitive);
+}
+
+static void apply_restored_find_selection(QLineEdit& edit, int cursor_position, int selection_start, int selection_length)
+{
+    auto length = static_cast<int>(edit.text().length());
+    auto clamped_cursor = clamp(cursor_position, 0, length);
+    if (selection_length > 0 && selection_start >= 0 && selection_start < length) {
+        auto clamped_length = min(selection_length, length - selection_start);
+        if (clamped_cursor == selection_start)
+            edit.setSelection(selection_start + clamped_length, -clamped_length);
+        else
+            edit.setSelection(selection_start, clamped_length);
+        return;
+    }
+    edit.deselect();
+    edit.setCursorPosition(clamped_cursor);
+}
+
+LiveFindInPageState FindInPageWidget::capture_state() const
+{
+    LiveFindInPageState state;
+    state.open = isVisible();
+    state.query = ak_string_from_qstring(m_find_text->text());
+    state.match_case = m_match_case->isChecked();
+    state.focused = hasFocus() || m_find_text->hasFocus();
+    state.cursor_position = m_find_text->cursorPosition();
+    state.selection_start = m_find_text->selectionStart();
+    state.selection_length = static_cast<int>(m_find_text->selectedText().length());
+    return state;
+}
+
+void FindInPageWidget::restore_state(LiveFindInPageState const& state, bool trigger_search_now)
+{
+    ++m_selected_text_request_id;
+    m_restored_focus_selection.clear();
+    m_suppress_select_all_on_focus = false;
+    m_keeps_query_on_focus = false;
+
+    {
+        QSignalBlocker text_blocker(m_find_text);
+        QSignalBlocker case_blocker(m_match_case);
+        m_find_text->setText(qstring_from_ak_string(state.query));
+        m_match_case->setChecked(state.match_case);
+    }
+
+    auto length = static_cast<int>(m_find_text->text().length());
+    auto clamped_cursor = clamp(state.cursor_position, 0, length);
+    auto clamped_sel_start = state.selection_length > 0 && state.selection_start >= 0 && state.selection_start < length
+        ? state.selection_start
+        : -1;
+    auto clamped_sel_length = clamped_sel_start >= 0
+        ? min(state.selection_length, length - clamped_sel_start)
+        : 0;
+    RestoredSelection selection {
+        .cursor_position = clamped_cursor,
+        .selection_start = clamped_sel_start,
+        .selection_length = clamped_sel_length,
+    };
+
+    apply_restored_find_selection(*m_find_text, selection.cursor_position, selection.selection_start, selection.selection_length);
+
+    if (state.open) {
+        setVisible(true);
+        if (state.focused) {
+            m_restored_focus_selection = selection;
+            m_suppress_select_all_on_focus = true;
+            m_keeps_query_on_focus = true;
+            focus_search_field();
+            apply_restored_find_selection(*m_find_text, selection.cursor_position, selection.selection_start, selection.selection_length);
+        }
+        if (trigger_search_now && !state.query.is_empty())
+            find_text_changed();
+    } else {
+        setVisible(false);
+    }
+}
+
+void FindInPageWidget::rerun_search()
+{
+    if (!isVisible() || m_find_text->text().isEmpty())
+        return;
+    find_text_changed();
 }
 
 void FindInPageWidget::keyPressEvent(QKeyEvent* event)
@@ -247,16 +335,31 @@ void FindInPageWidget::keyPressEvent(QKeyEvent* event)
 void FindInPageWidget::close_bar()
 {
     ++m_selected_text_request_id;
-    m_content_view->find_in_page_end();
+    if (m_content_view)
+        m_content_view->find_in_page_end();
     setVisible(false);
-    m_content_view->setFocus();
+    if (m_content_view)
+        m_content_view->setFocus();
 }
 
 void FindInPageWidget::focusInEvent(QFocusEvent* event)
 {
     QWidget::focusInEvent(event);
     m_find_text->setFocus();
+    if (exchange(m_suppress_select_all_on_focus, false)) {
+        m_keeps_query_on_focus = false;
+        ++m_selected_text_request_id;
+        if (auto restored = m_restored_focus_selection; restored.has_value()) {
+            m_restored_focus_selection.clear();
+            apply_restored_find_selection(*m_find_text, restored->cursor_position, restored->selection_start, restored->selection_length);
+        }
+        return;
+    }
     if (exchange(m_keeps_query_on_focus, false)) {
+        m_find_text->selectAll();
+        return;
+    }
+    if (!m_content_view) {
         m_find_text->selectAll();
         return;
     }
@@ -314,6 +417,8 @@ void FindInPageWidget::showEvent(QShowEvent*)
 void FindInPageWidget::hideEvent(QHideEvent*)
 {
     m_keeps_query_on_focus = false;
+    m_suppress_select_all_on_focus = false;
+    m_restored_focus_selection.clear();
     if (m_tab && m_tab->isVisible())
         m_tab->update_hover_label();
 }

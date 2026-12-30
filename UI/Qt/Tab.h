@@ -24,6 +24,7 @@
 #include <LibWebView/SingleWordHostLookup.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
+#include <UI/Qt/LiveSessionState.h>
 #include <UI/Qt/LocationEdit.h>
 #include <UI/Qt/NotificationBar.h>
 #include <UI/Qt/PageDialogs.h>
@@ -78,6 +79,7 @@ struct DeferredTab {
     // it, instead.
     Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
     RefPtr<SavedSessionValues> extension_values {};
+    Optional<LiveTabState> pending_live_state {};
 };
 
 struct InitialTabState {
@@ -144,6 +146,14 @@ public:
     void show_find_in_page();
     void find_previous();
     void find_next();
+
+    Optional<LiveTabState> pending_live_state() const
+    {
+        return m_deferred_tab.has_value() ? m_deferred_tab->pending_live_state : Optional<LiveTabState> {};
+    }
+    Optional<LiveFindInPageState> capture_find_in_page_state() const;
+    void apply_live_tab_state(LiveTabState);
+    void cancel_pending_live_dom_restore();
 
     enum class CloseDecision {
         Approved,
@@ -356,6 +366,9 @@ private:
     Optional<SessionTabId> m_session_tab_id;
     Optional<DeferredTab> m_deferred_tab;
     RefPtr<SavedSessionValues> m_extension_values_for_retry;
+    Optional<LivePageDOMState> m_pending_live_dom_state;
+    bool m_pending_find_in_page_rerun { false };
+    Optional<u64> m_live_session_restore_listener;
 };
 
 }

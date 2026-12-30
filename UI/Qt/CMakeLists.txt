@@ -99,6 +99,8 @@ add_library(ladybird_impl STATIC
     WindowScreenObserver.cpp
     WindowToolbar.cpp
 )
+# Fork additions kept separate from upstream's list to avoid rebase conflicts.
+target_sources(ladybird_impl PRIVATE LiveSessionState.cpp)
 if (NOT APPLE AND NOT ANDROID)
     target_sources(ladybird_impl PRIVATE
         AccessibilityInterface.cpp
