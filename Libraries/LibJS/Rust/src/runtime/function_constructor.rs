@@ -301,9 +301,11 @@ impl FunctionConstructor {
 
 /// Small bounded cache of parsed dynamic `Function(...)` descriptions keyed by kind, parameters,
 /// and body. Caching the immutable `SharedFunctionDescription` (instead of a GC
-/// `SharedFunctionInstanceData`) skips reparsing and shares immutable precompiled bytecode while
-/// still giving every dynamic function its own `SharedFunctionInstanceData`, `Executable`,
-/// inline-cache feedback, JIT compilation state, and `SourceCode`.
+/// `SharedFunctionInstanceData`) skips reparsing while still giving every dynamic function its own
+/// `SharedFunctionInstanceData`, `Executable`, inline-cache feedback, JIT compilation state, and
+/// `SourceCode`.
+// NB: The bytecode is not shared. Its environment layouts record which variables were assigned, so one function that
+//     assigns a variable would keep the JIT from using it as a constant in all others.
 pub struct DynamicFunctionCache {
     entries: RefCell<VecDeque<DynamicFunctionCacheEntry>>,
 }
@@ -367,7 +369,6 @@ impl DynamicFunctionCache {
         if source_text.length_in_code_units() > Self::MAX_SOURCE_CODE_UNITS {
             return;
         }
-        description.payload.script.set_retains_compiled_functions(true);
         let mut entries = self.entries.borrow_mut();
         if entries.len() >= Self::MAX_ENTRIES {
             entries.pop_front();
