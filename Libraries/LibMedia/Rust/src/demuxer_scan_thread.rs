@@ -10,15 +10,86 @@ use crate::demuxer_scan_state::DemuxerScanState;
 use crate::media_stream::{Availability, MediaStream};
 use crate::time_ranges::TimeRanges;
 use libcore_rust::event_loop_handle::EventLoopHandle;
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
 pub type ScanFunction = Box<dyn FnMut(&Availability) -> DemuxerScanState + Send>;
 
+const SCAN_POOL_MAX_THREADS: usize = 4;
+
+struct ScanPool {
+    queue: VecDeque<Arc<DemuxerScanThread>>,
+    threads_started: usize,
+}
+
+static SCAN_POOL: Mutex<ScanPool> = Mutex::new(ScanPool {
+    queue: VecDeque::new(),
+    threads_started: 0,
+});
+static SCAN_POOL_CONDITION: Condvar = Condvar::new();
+
+fn scan_pool_worker() {
+    loop {
+        let job = {
+            let mut pool = SCAN_POOL.lock().unwrap();
+            loop {
+                if let Some(job) = pool.queue.pop_front() {
+                    break job;
+                }
+                pool = SCAN_POOL_CONDITION.wait(pool).unwrap();
+            }
+        };
+        job.run_pending_scans();
+    }
+}
+
+fn ensure_scan_pool_worker() -> std::io::Result<()> {
+    let mut pool = SCAN_POOL.lock().unwrap();
+    while pool.threads_started < SCAN_POOL_MAX_THREADS {
+        let thread = std::thread::Builder::new()
+            .name(format!("Buffered Scan/{}", pool.threads_started))
+            .spawn(scan_pool_worker);
+        match thread {
+            Ok(_) => {
+                pool.threads_started += 1;
+                // Spawn one worker on demand until the pool is saturated.
+                if pool.queue.len() < pool.threads_started {
+                    break;
+                }
+            }
+            Err(error) if pool.threads_started == 0 => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+fn enqueue_scan_job(job: Arc<DemuxerScanThread>) {
+    let mut pool = SCAN_POOL.lock().unwrap();
+    if pool.threads_started < SCAN_POOL_MAX_THREADS && pool.queue.len() >= pool.threads_started {
+        if std::thread::Builder::new()
+            .name(format!("Buffered Scan/{}", pool.threads_started))
+            .spawn(scan_pool_worker)
+            .is_ok()
+        {
+            pool.threads_started += 1;
+        }
+    }
+    pool.queue.push_back(job);
+    SCAN_POOL_CONDITION.notify_one();
+}
+
 struct State {
     rescan_requested: bool,
+    scheduled: bool,
     exit_requested: bool,
     handler_event_loop: Option<EventLoopHandle>,
+}
+
+struct RunnerState {
+    scan: Option<ScanFunction>,
+    last_dispatched_state: DemuxerScanState,
 }
 
 struct HandlerThreadState {
@@ -27,12 +98,12 @@ struct HandlerThreadState {
     on_change: Option<Arc<ScanStateChangeHandler>>,
 }
 
-// Runs a demuxer's buffered scan on its own thread, rescanning whenever the stream's available data changes.
+// Runs a demuxer's buffered scan on a shared bounded worker pool, rescanning whenever the stream's available data changes.
 pub struct DemuxerScanThread {
     stream: Arc<dyn MediaStream>,
 
     mutex: Mutex<State>,
-    condition: Condvar,
+    runner: Mutex<RunnerState>,
 
     handler_thread_state: Mutex<HandlerThreadState>,
 }
@@ -43,14 +114,20 @@ impl DemuxerScanThread {
         initial_state: DemuxerScanState,
         scan: ScanFunction,
     ) -> DecoderErrorOr<Arc<Self>> {
+        crate::decoder_try_alloc!(ensure_scan_pool_worker());
+
         let scan_thread = Arc::new(Self {
             stream,
             mutex: Mutex::new(State {
                 rescan_requested: true,
+                scheduled: false,
                 exit_requested: false,
                 handler_event_loop: None,
             }),
-            condition: Condvar::new(),
+            runner: Mutex::new(RunnerState {
+                scan: Some(scan),
+                last_dispatched_state: DemuxerScanState::default(),
+            }),
             handler_thread_state: Mutex::new(HandlerThreadState {
                 handler_thread_id: None,
                 main_thread_state: Arc::new(initial_state),
@@ -62,28 +139,58 @@ impl DemuxerScanThread {
         scan_thread
             .stream
             .set_available_ranges_change_observer(Some(Box::new(move || {
-                let mut state = observed_scan_thread.mutex.lock().unwrap();
-                state.rescan_requested = true;
-                observed_scan_thread.condition.notify_all();
+                observed_scan_thread.request_rescan();
             })));
 
-        let running_scan_thread = scan_thread.clone();
-        let thread = std::thread::Builder::new()
-            .name("Buffered Scan".into())
-            .spawn(move || running_scan_thread.run(scan));
-        if thread.is_err() {
-            scan_thread.stream.set_available_ranges_change_observer(None);
-        }
-        drop(crate::decoder_try_alloc!(thread));
-
+        scan_thread.schedule();
         Ok(scan_thread)
+    }
+
+    fn request_rescan(self: &Arc<Self>) {
+        let should_enqueue = {
+            let mut state = self.mutex.lock().unwrap();
+            if state.exit_requested {
+                return;
+            }
+            state.rescan_requested = true;
+            if state.scheduled {
+                false
+            } else {
+                state.scheduled = true;
+                true
+            }
+        };
+        if should_enqueue {
+            enqueue_scan_job(self.clone());
+        }
+    }
+
+    fn schedule(self: &Arc<Self>) {
+        let should_enqueue = {
+            let mut state = self.mutex.lock().unwrap();
+            if state.exit_requested || !state.rescan_requested || state.scheduled {
+                false
+            } else {
+                state.scheduled = true;
+                true
+            }
+        };
+        if should_enqueue {
+            enqueue_scan_job(self.clone());
+        }
     }
 
     pub fn shutdown(&self) {
         self.stream.set_available_ranges_change_observer(None);
-        let mut state = self.mutex.lock().unwrap();
-        state.exit_requested = true;
-        self.condition.notify_all();
+        let is_scheduled = {
+            let mut state = self.mutex.lock().unwrap();
+            state.exit_requested = true;
+            state.rescan_requested = false;
+            state.scheduled
+        };
+        if !is_scheduled {
+            self.runner.lock().unwrap().scan = None;
+        }
     }
 
     pub fn main_thread_state(&self) -> Arc<DemuxerScanState> {
@@ -94,7 +201,7 @@ impl DemuxerScanThread {
         handler_thread_state.main_thread_state.clone()
     }
 
-    pub fn set_change_handler(&self, event_loop: EventLoopHandle, handler: Option<ScanStateChangeHandler>) {
+    pub fn set_change_handler(self: &Arc<Self>, event_loop: EventLoopHandle, handler: Option<ScanStateChangeHandler>) {
         {
             let mut handler_thread_state = self.handler_thread_state.lock().unwrap();
             if let Some(handler_thread_id) = handler_thread_state.handler_thread_id {
@@ -104,28 +211,37 @@ impl DemuxerScanThread {
             handler_thread_state.on_change = handler.map(Arc::new);
         }
 
-        let mut state = self.mutex.lock().unwrap();
-        state.handler_event_loop = Some(event_loop);
-
-        // Deliver any state that was scanned before a home event loop existed.
-        state.rescan_requested = true;
-        self.condition.notify_all();
+        {
+            let mut state = self.mutex.lock().unwrap();
+            state.handler_event_loop = Some(event_loop);
+            // Deliver any state that was scanned before a home event loop existed.
+            state.rescan_requested = true;
+        }
+        self.schedule();
     }
 
-    fn run(self: Arc<Self>, mut scan: ScanFunction) {
-        let mut last_dispatched_state = DemuxerScanState::default();
+    fn run_pending_scans(self: Arc<Self>) {
         loop {
-            {
-                let state = self.mutex.lock().unwrap();
-                let mut state = self
-                    .condition
-                    .wait_while(state, |state| !state.rescan_requested && !state.exit_requested)
-                    .unwrap();
+            let handler_event_loop = {
+                let mut state = self.mutex.lock().unwrap();
                 if state.exit_requested {
+                    state.scheduled = false;
+                    drop(state);
+                    self.runner.lock().unwrap().scan = None;
+                    return;
+                }
+                if !state.rescan_requested {
+                    state.scheduled = false;
                     return;
                 }
                 state.rescan_requested = false;
-            }
+                state.handler_event_loop.clone()
+            };
+
+            let mut runner = self.runner.lock().unwrap();
+            let Some(scan) = runner.scan.as_mut() else {
+                continue;
+            };
 
             // Derive completeness from the same snapshot the scan uses, never from later stream state.
             // Changes during the scan request another pass through the availability observer.
@@ -133,14 +249,10 @@ impl DemuxerScanThread {
             let mut new_state = scan(&availability);
             new_state.resource_is_complete = availability.is_closed && availability.all_bytes_are_available();
 
-            if new_state == last_dispatched_state {
+            if new_state == runner.last_dispatched_state {
                 continue;
             }
 
-            let handler_event_loop = {
-                let state = self.mutex.lock().unwrap();
-                state.handler_event_loop.clone()
-            };
             let Some(handler_event_loop) = handler_event_loop else {
                 continue;
             };
@@ -159,7 +271,7 @@ impl DemuxerScanThread {
                 }
             });
             if posted {
-                last_dispatched_state = new_state;
+                runner.last_dispatched_state = new_state;
             }
         }
     }

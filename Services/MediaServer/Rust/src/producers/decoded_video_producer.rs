@@ -58,24 +58,10 @@ impl DecodedVideoProducer {
             reader.control(),
             track,
             auto_suspend_idle_timeout,
+            DecodeThreadState::new(reader),
         ));
         thread_data.set_read_unblocked_handler(None);
         let producer = Arc::new(DecodedVideoProducer::new(&thread_data));
-
-        let thread = std::thread::Builder::new().name("Video Decoder".into()).spawn(move || {
-            let mut decode_thread = DecodeThreadState::new(reader);
-            thread_data.register_decode_thread(&decode_thread);
-            thread_data.wait_for_start();
-            while !thread_data.should_thread_exit() {
-                if thread_data.handle_auto_suspension(&mut decode_thread) {
-                    continue;
-                }
-                thread_data.handle_seek(&mut decode_thread);
-                thread_data.push_data_and_decode_some_frames(&mut decode_thread);
-            }
-            thread_data.release_decoder(&mut decode_thread);
-        });
-        libmedia_rust::decoder_try_alloc!(thread);
 
         Ok(producer)
     }
@@ -219,11 +205,18 @@ enum SuspensionRequest {
     FromConsumer,
 }
 
+enum SuspensionOutcome {
+    NotSuspended(DecodeThreadState),
+    Resumed(DecodeThreadState),
+    ParkedAndExit,
+}
+
 struct State {
     frame_storage_was_freed: bool,
     requested_state: RequestedState,
 
     decode_thread_id: Option<ThreadId>,
+    parked_decode_state: Option<DecodeThreadState>,
     codec_configuration_needed_for_debug_info: bool,
     decoding_debug_info: TrackDecodingDebugInfo,
     last_frame_debug_info: Option<VideoFrameDebugInfo>,
@@ -500,6 +493,7 @@ impl ThreadData {
         demuxer_track_control: Arc<dyn DemuxerTrackControl>,
         track: &Track,
         auto_suspend_idle_timeout: Duration,
+        decode_state: DecodeThreadState,
     ) -> Self {
         Self {
             main_thread_event_loop,
@@ -508,6 +502,7 @@ impl ThreadData {
                     frame_storage_was_freed: false,
                     requested_state: RequestedState::None,
                     decode_thread_id: None,
+                    parked_decode_state: Some(decode_state),
                     codec_configuration_needed_for_debug_info: false,
                     decoding_debug_info: TrackDecodingDebugInfo::default(),
                     last_frame_debug_info: None,
@@ -917,13 +912,60 @@ impl ThreadData {
         self.error_handler.set(handler);
     }
 
-    fn start(&self) {
+    fn spawn_decode_thread_while_locked(self: &Arc<Self>, state: &mut State) {
+        if state.requested_state != RequestedState::Running {
+            return;
+        }
+        let Some(mut decode_thread) = state.parked_decode_state.take() else {
+            return;
+        };
+        let thread_data = self.clone();
+        let spawned = std::thread::Builder::new().name("Video Decoder".into()).spawn(move || {
+            decode_thread.decode_thread_id = std::thread::current().id();
+            thread_data.register_decode_thread(&decode_thread);
+            let mut decode_thread = Some(decode_thread);
+            while !thread_data.should_thread_exit() {
+                let Some(dt) = decode_thread.take() else {
+                    break;
+                };
+                match thread_data.handle_auto_suspension(dt) {
+                    SuspensionOutcome::NotSuspended(mut dt) => {
+                        thread_data.handle_seek(&mut dt);
+                        thread_data.push_data_and_decode_some_frames(&mut dt);
+                        decode_thread = Some(dt);
+                    }
+                    SuspensionOutcome::Resumed(dt) => {
+                        decode_thread = Some(dt);
+                    }
+                    SuspensionOutcome::ParkedAndExit => {
+                        return;
+                    }
+                }
+            }
+            if let Some(mut dt) = decode_thread {
+                thread_data.release_decoder(&mut dt);
+                let mut locker = thread_data.take_lock();
+                locker.decode_thread_id = None;
+            }
+        });
+        if let Err(error) = spawned {
+            self.invoke_on_main_thread_while_locked(state, move |self_| {
+                self_.dispatch_error(DecoderError::with_description(
+                    DecoderErrorCategory::Memory,
+                    format!("Failed to start video decode thread: {error}"),
+                ));
+            });
+        }
+    }
+
+    fn start(self: &Arc<Self>) {
         let mut locker = self.take_lock();
         if locker.requested_state != RequestedState::None {
             return;
         }
         locker.requested_state = RequestedState::Running;
         locker.last_consumer_activity = MonotonicTime::now();
+        self.spawn_decode_thread_while_locked(&mut locker);
         self.wake();
     }
 
@@ -937,9 +979,22 @@ impl ThreadData {
             locker.requested_state = RequestedState::Running;
             locker.last_consumer_activity = MonotonicTime::now();
         }
-        locker.suspension_request = SuspensionRequest::FromConsumer;
         self.demuxer_track_control.set_blocking_reads_aborted_for_track();
         self.demuxer_read_is_blocked.store(false, Ordering::SeqCst);
+        if locker.parked_decode_state.is_some() {
+            locker.queue.clear();
+            locker.last_queued_frame = None;
+            locker.decoding_debug_info = TrackDecodingDebugInfo::default();
+            locker.decoding_debug_info.is_suspended = true;
+            locker.last_frame_debug_info = None;
+            locker.suspension_request = SuspensionRequest::None;
+            self.resolve_seek(self.seek_id.load(Ordering::SeqCst));
+            locker.current_halting_status = PipelineStatus::Suspended;
+            locker.downstream_needs_wake = true;
+            self.dispatch_wake_if_needed_while_locked(&mut locker);
+            return;
+        }
+        locker.suspension_request = SuspensionRequest::FromConsumer;
         locker.downstream_needs_wake = true;
         self.dispatch_wake_if_needed_while_locked(&mut locker);
         self.wake();
@@ -948,6 +1003,7 @@ impl ThreadData {
     fn exit(&self) {
         let mut locker = self.take_lock();
         locker.requested_state = RequestedState::Exit;
+        locker.parked_decode_state = None;
         self.demuxer_track_control.set_blocking_reads_aborted_for_track();
         self.wake();
     }
@@ -990,7 +1046,7 @@ impl ThreadData {
         (locker, WaitResult::ExitDecodeLoop)
     }
 
-    fn seek(&self, timestamp: Duration, invalidate_held_data: InvalidateHeldData) {
+    fn seek(self: &Arc<Self>, timestamp: Duration, invalidate_held_data: InvalidateHeldData) {
         let mut locker = self.take_lock();
         assert!(!locker.decode_thread_is_current_thread());
         Self::note_consumer_activity_while_locked(&mut locker);
@@ -1006,6 +1062,11 @@ impl ThreadData {
         self.demuxer_track_control.set_blocking_reads_aborted_for_track();
         // The aborted read reports that it stopped blocking only once the decode thread wakes.
         self.demuxer_read_is_blocked.store(false, Ordering::SeqCst);
+        if locker.requested_state == RequestedState::Running && locker.parked_decode_state.is_some() {
+            locker.current_halting_status = PipelineStatus::Pending;
+            locker.decoding_debug_info.is_suspended = false;
+            self.spawn_decode_thread_while_locked(&mut locker);
+        }
         self.wake();
     }
 
@@ -1018,16 +1079,6 @@ impl ThreadData {
         let mut locker = self.take_lock();
         assert!(locker.decode_thread_id.is_none());
         locker.decode_thread_id = Some(decode_thread.decode_thread_id);
-    }
-
-    fn wait_for_start(&self) {
-        let locker = self.take_lock();
-        drop(
-            self.wait_state
-                .condition
-                .wait_while(locker, |locker| locker.requested_state == RequestedState::None)
-                .unwrap(),
-        );
     }
 
     fn should_break_out_of_loop_while_locked(state: &State) -> bool {
@@ -1053,11 +1104,11 @@ impl ThreadData {
         });
     }
 
-    fn handle_auto_suspension(self: &Arc<Self>, decode_thread: &mut DecodeThreadState) -> bool {
+    fn handle_auto_suspension(self: &Arc<Self>, mut decode_thread: DecodeThreadState) -> SuspensionOutcome {
         assert!(decode_thread.is_current_thread());
         let mut locker = self.take_lock();
         if locker.suspension_request == SuspensionRequest::None {
-            return false;
+            return SuspensionOutcome::NotSuspended(decode_thread);
         }
         locker.queue.clear();
         locker.last_queued_frame = None;
@@ -1078,19 +1129,20 @@ impl ThreadData {
         locker.downstream_needs_wake = true;
         self.dispatch_wake_if_needed_while_locked(&mut locker);
 
-        loop {
-            if locker.requested_state == RequestedState::Exit {
-                return true;
-            }
-            if self.last_processed_seek_id.load(Ordering::SeqCst) != self.seek_id.load(Ordering::SeqCst) {
-                break;
-            }
-            locker = self.wait_state.condition.wait(locker).unwrap();
+        if locker.requested_state == RequestedState::Exit {
+            locker.decode_thread_id = None;
+            return SuspensionOutcome::ParkedAndExit;
         }
-        locker.current_halting_status = PipelineStatus::Pending;
-        locker.decoding_debug_info.is_suspended = false;
+        if self.last_processed_seek_id.load(Ordering::SeqCst) != self.seek_id.load(Ordering::SeqCst) {
+            locker.current_halting_status = PipelineStatus::Pending;
+            locker.decoding_debug_info.is_suspended = false;
+            return SuspensionOutcome::Resumed(decode_thread);
+        }
 
-        true
+        // Release the OS thread while suspended; seek() will respawn a thread when decoding resumes.
+        locker.decode_thread_id = None;
+        locker.parked_decode_state = Some(decode_thread);
+        SuspensionOutcome::ParkedAndExit
     }
 
     fn queue_frame(self: &Arc<Self>, state: &mut State, frame: &Arc<VideoFrame>) {

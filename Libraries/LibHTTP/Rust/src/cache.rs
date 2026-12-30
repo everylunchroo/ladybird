@@ -256,7 +256,17 @@ mod keys {
         request_headers: &(impl HeaderListView + ?Sized),
         response_headers: &(impl HeaderListView + ?Sized),
     ) -> Option<CacheDigest> {
-        let field_names = vary_field_names(response_headers)?;
+        let mut field_names = vary_field_names(response_headers)?;
+
+        // AD-HOC: Separate CORS requests carrying an `Origin` header from non-Origin requests (and distinct origins)
+        //         even when the server omitted `Vary: Origin`, so a non-CORS cached entry is never served to a CORS
+        //         fetch and an origin-specific ACAO response is never served to another origin.
+        if request_headers.contains(b"Origin")
+            && let Err(insert_index) = field_names.binary_search_by(|name| name.as_slice().cmp(b"origin"))
+        {
+            field_names.insert(insert_index, b"origin".to_vec());
+        }
+
         if field_names.is_empty() {
             return Some(CacheDigest::default());
         }
@@ -1797,6 +1807,19 @@ mod tests {
         assert_ne!(vary_key(&[("Accept", "a")]), vary_key(&[("Accept", "b")]));
         assert_ne!(vary_key(&[]), vary_key(&[("X-Other", "")]));
         assert_ne!(vary_key(&[("X-Other", "a")]), vary_key(&[("X-Other", "A")]));
+
+        // CORS requests carrying `Origin` must never reuse a non-Origin cached entry even without `Vary: Origin`.
+        let no_vary = list(&[]);
+        let no_origin_key = create_vary_key(&list(&[]), &no_vary).unwrap();
+        let origin_a_key = create_vary_key(&list(&[("Origin", "https://a.example")]), &no_vary).unwrap();
+        let origin_b_key = create_vary_key(&list(&[("Origin", "https://b.example")]), &no_vary).unwrap();
+        assert_eq!(no_origin_key, CacheDigest::default());
+        assert_ne!(no_origin_key, origin_a_key);
+        assert_ne!(origin_a_key, origin_b_key);
+        assert_eq!(
+            origin_a_key,
+            create_vary_key(&list(&[("origin", "https://a.example")]), &no_vary).unwrap()
+        );
 
         let path = path_for_cache_entry(std::path::Path::new("/cache"), &key, &CacheDigest::default());
         let name = path.file_name().unwrap().to_str().unwrap();

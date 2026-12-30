@@ -1582,36 +1582,94 @@ impl PlaybackManagerCore {
         promise_id
     }
 
+    fn spawn_init_media_source_work(work: Box<dyn FnOnce() + Send>) {
+        const MAX_INIT_MEDIA_SOURCE_THREADS: usize = 8;
+        const INIT_WORKER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        struct InitPool {
+            queue: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
+            active_threads: usize,
+        }
+
+        static INIT_POOL: std::sync::Mutex<InitPool> = std::sync::Mutex::new(InitPool {
+            queue: std::collections::VecDeque::new(),
+            active_threads: 0,
+        });
+        static INIT_COND: std::sync::Condvar = std::sync::Condvar::new();
+
+        fn worker_loop() {
+            loop {
+                let job = {
+                    let mut pool = INIT_POOL.lock().unwrap();
+                    loop {
+                        if let Some(job) = pool.queue.pop_front() {
+                            break Some(job);
+                        }
+                        let (guard, timeout) = INIT_COND.wait_timeout(pool, INIT_WORKER_IDLE_TIMEOUT).unwrap();
+                        pool = guard;
+                        if let Some(job) = pool.queue.pop_front() {
+                            break Some(job);
+                        }
+                        if timeout.timed_out() {
+                            pool.active_threads -= 1;
+                            break None;
+                        }
+                    }
+                };
+                let Some(job) = job else {
+                    return;
+                };
+                job();
+            }
+        }
+
+        let mut pool = INIT_POOL.lock().unwrap();
+        pool.queue.push_back(work);
+        if pool.active_threads < MAX_INIT_MEDIA_SOURCE_THREADS && pool.queue.len() > pool.active_threads {
+            if std::thread::Builder::new()
+                .name("InitMediaSource".into())
+                .spawn(worker_loop)
+                .is_ok()
+            {
+                pool.active_threads += 1;
+            }
+        } else if pool.active_threads == 0 {
+            std::thread::Builder::new()
+                .name("InitMediaSource".into())
+                .spawn(worker_loop)
+                .unwrap();
+            pool.active_threads += 1;
+        }
+        INIT_COND.notify_one();
+    }
+
     fn add_media_source_from_stream(&mut self, stream: &Arc<dyn MediaStream>, promise: AddMediaSourcePromise) {
         let manager = self.weak();
         let main_thread_event_loop = self.event_loop.clone();
         let promise_id = self.begin_media_source_addition(promise, None);
 
         let stream = stream.clone();
-        std::thread::Builder::new()
-            .name("InitMediaSource".into())
-            .spawn(move || {
-                let demuxer_or_error = create_demuxer(&stream);
-                let demuxer = match demuxer_or_error {
-                    Ok(demuxer) => demuxer,
-                    Err(error) => {
-                        Self::reject_media_source(manager, promise_id, &main_thread_event_loop, error);
-                        return;
-                    }
-                };
-
-                let maybe_error = Self::prepare_playback_from_demuxer(
-                    &manager,
-                    &demuxer,
-                    &main_thread_event_loop,
-                    promise_id,
-                    CodecSupportCheck::Checked,
-                );
-                if let Err(error) = maybe_error {
+        Self::spawn_init_media_source_work(Box::new(move || {
+            let demuxer_or_error = create_demuxer(&stream);
+            let demuxer = match demuxer_or_error {
+                Ok(demuxer) => demuxer,
+                Err(error) => {
                     Self::reject_media_source(manager, promise_id, &main_thread_event_loop, error);
+                    return;
                 }
-            })
-            .unwrap();
+            };
+
+            let maybe_error = Self::prepare_playback_from_demuxer(
+                &manager,
+                &demuxer,
+                &main_thread_event_loop,
+                promise_id,
+                CodecSupportCheck::Checked,
+            );
+            if let Err(error) = maybe_error {
+                Self::reject_media_source(manager, promise_id, &main_thread_event_loop, error);
+            }
+        }));
     }
 
     fn add_media_source_from_demuxer(
@@ -1625,21 +1683,18 @@ impl PlaybackManagerCore {
         let promise_id = self.begin_media_source_addition(promise, Some(demuxer.clone()));
 
         let demuxer = demuxer.clone();
-        std::thread::Builder::new()
-            .name("InitMediaSource".into())
-            .spawn(move || {
-                let maybe_error = Self::prepare_playback_from_demuxer(
-                    &manager,
-                    &demuxer,
-                    &main_thread_event_loop,
-                    promise_id,
-                    codec_support,
-                );
-                if let Err(error) = maybe_error {
-                    Self::reject_media_source(manager, promise_id, &main_thread_event_loop, error);
-                }
-            })
-            .unwrap();
+        Self::spawn_init_media_source_work(Box::new(move || {
+            let maybe_error = Self::prepare_playback_from_demuxer(
+                &manager,
+                &demuxer,
+                &main_thread_event_loop,
+                promise_id,
+                codec_support,
+            );
+            if let Err(error) = maybe_error {
+                Self::reject_media_source(manager, promise_id, &main_thread_event_loop, error);
+            }
+        }));
     }
 
     fn set_up_producers(&mut self) {

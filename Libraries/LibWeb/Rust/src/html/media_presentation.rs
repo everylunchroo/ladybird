@@ -36,8 +36,8 @@ use crate::html::html_video_element::{
     visual_clones, visual_source,
 };
 use crate::html::media::{
-    HAVE_CURRENT_DATA, MEDIA_HAS_STARTED_PLAYBACK, MEDIA_HOLDS_SCREEN_WAKE_LOCK, MEDIA_IS_PLAYING_AUDIO,
-    MediaElementState, media_core, playback_manager, step,
+    HAVE_CURRENT_DATA, MEDIA_HAS_STARTED_PLAYBACK, MEDIA_HOLDS_SCREEN_WAKE_LOCK, MEDIA_IS_PLAYING_AUDIO, MEDIA_PAUSED,
+    MEDIA_SEEKING, MediaElementState, media_core, playback_manager, step,
 };
 use crate::html::media_controls;
 use crate::html::media_data::ops;
@@ -326,9 +326,13 @@ fn video_sink_should_tick(
     if element.document().document_core().is_hidden() {
         return Some(false);
     }
-    // NB: The rendering update runs the callbacks, which a hidden document does not get.
+    // NB: The rendering update runs the callbacks, which a hidden document does not get. Do not force ticking for a
+    //     paused, non-seeking element that already has current frame data.
     if is_video(element) && has_video_frame_request_callbacks(element) {
-        return Some(true);
+        let core = media_core(&element);
+        if !core.has(MEDIA_PAUSED) || core.has(MEDIA_SEEKING) || core.ready_state.get() < HAVE_CURRENT_DATA {
+            return Some(true);
+        }
     }
     // A document that the rendering update didn't lay out isn't rendered (one in a display: none iframe, e.g.), so
     // nothing of it is painted. Its layout isn't read either: A style update may be flying for it, which can make that

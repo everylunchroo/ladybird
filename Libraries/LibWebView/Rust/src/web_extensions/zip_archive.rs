@@ -25,7 +25,7 @@ use crc32fast::hash as crc32;
 use libcompress_rust::{Decompressor, Format};
 
 /// The longest archive that the browser reads.
-pub const MAX_ARCHIVE_LENGTH: u64 = 128 * 1024 * 1024;
+pub const MAX_ARCHIVE_LENGTH: u64 = 256 * 1024 * 1024;
 /// The most entries that an archive may have.
 pub const MAX_ENTRY_COUNT: usize = 20_000;
 /// The longest name of an entry, in bytes.

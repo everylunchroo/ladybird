@@ -98,6 +98,9 @@ pub struct AiaCollector {
     /// Whether the last verification refused a certificate, and so failed the handshake.
     pub has_failed_handshake: Cell<bool>,
 
+    /// Whether the last verification only succeeded because of a user-granted certificate exception.
+    pub accepted_by_certificate_exception: Cell<bool>,
+
     /// The server's certificate, if the last verification refused it, and why.
     pub rejected_certificate: RefCell<Option<RejectedCertificate>>,
 
@@ -118,6 +121,7 @@ impl AiaCollector {
             is_connecting_to_proxy: Cell::new(false),
             refusal_fails_handshake: Cell::new(false),
             has_failed_handshake: Cell::new(false),
+            accepted_by_certificate_exception: Cell::new(false),
             rejected_certificate: RefCell::default(),
             #[cfg(target_os = "macos")]
             chain_for_system_verifier: RefCell::default(),
@@ -127,6 +131,7 @@ impl AiaCollector {
     /// Forgets what the last verification refused, ahead of another attempt.
     pub fn clear_rejection(&self) {
         self.has_failed_handshake.set(false);
+        self.accepted_by_certificate_exception.set(false);
         self.rejected_certificate.take();
         #[cfg(target_os = "macos")]
         self.chain_for_system_verifier.take();
@@ -508,6 +513,9 @@ fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector
         });
     drop(untrusted);
     if accepted_by_exception {
+        if let Some(collector) = site_collector {
+            collector.accepted_by_certificate_exception.set(true);
+        }
         result = 1;
     }
 

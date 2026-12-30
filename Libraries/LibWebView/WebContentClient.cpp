@@ -213,6 +213,7 @@ HashTable<WebContentClient*>& WebContentClient::clients()
 }
 
 static constexpr auto detached_page_close_timeout_ms = 1000;
+static constexpr auto keepalive_grace_period_ms = 1000;
 static constexpr auto close_server_exit_timeout_ms = 5000;
 static constexpr auto detached_page_forced_exit_timeout_ms = detached_page_close_timeout_ms + close_server_exit_timeout_ms;
 
@@ -234,6 +235,10 @@ WebContentClient::WebContentClient(NonnullOwnPtr<IPC::Transport> transport, Brow
 
 WebContentClient::~WebContentClient()
 {
+    if (m_detached_page_close_timer)
+        m_detached_page_close_timer->stop();
+    if (m_keepalive_grace_timer)
+        m_keepalive_grace_timer->stop();
     forget_screen_capture_server();
     // The tree can still hold a page of a process that is gone; it reads as closed from now on.
     for (auto& page : m_pages)
@@ -824,6 +829,9 @@ WebContentPage& WebContentClient::open_page_for_new_top_level_traversable(Web::P
 {
     if (m_detached_page_close_timer)
         m_detached_page_close_timer->stop();
+    if (m_keepalive_grace_timer)
+        m_keepalive_grace_timer->stop();
+    m_keepalive_grace_expired = false;
     Application::process_manager().cancel_forced_exit(child_id());
 
     auto& page = open_page(page_id, traversable);
@@ -847,18 +855,25 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
         page->traversable().remove_page(*page);
 
     if (auto* page = find_page(page_id)) {
+        m_had_closed_tab_page = true;
         // A page that still needs a beforeunload check is not a detached
         // background close. It is being closed without waiting for WebContent,
         // e.g. because the user requested a forced close.
         if (page->needs_beforeunload_check())
             page->set_detached_close_pending(false);
-        // NB: The process can stay alive for other pages or for a shared worker, and the document must not go on in it.
-        //     Its close steps run through the traversable that is going away, so it cannot close by itself.
-        if (!page->detached_close_pending() || WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
+        bool has_other_open_pages = false;
+        for (auto const& [other_page_id, other_page] : m_pages) {
+            if (other_page_id != page_id && other_page->is_open()) {
+                has_other_open_pages = true;
+                break;
+            }
+        }
+        // NB: The process can stay alive for other pages or for a shared/service worker, and the document must not go
+        //     on in it. When this was the last open page and a detached close is pending, let WebContent finish its
+        //     unload steps (e.g. sendBeacon/keepalive) instead of immediately discarding the page.
+        if (!page->detached_close_pending() || has_other_open_pages || WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
             page->async_discard_embedded_page();
         PictureInPictureManager::the().close_window_and_its_page(*page);
-        // NB: Other tabs can keep the process alive, so its page has to go as well.
-        page->async_discard_embedded_page();
         page->close();
     }
     // Forgotten once the page is closed, so nothing registers it again.
@@ -869,6 +884,9 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
 
 NonnullRefPtr<WebContentPage> WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTraversable& traversable)
 {
+    if (m_keepalive_grace_timer)
+        m_keepalive_grace_timer->stop();
+    m_keepalive_grace_expired = false;
     NonnullRefPtr page = open_page(page_id, traversable);
     if (m_unassigned_initial_page_id == page_id)
         m_unassigned_initial_page_id.clear();
@@ -996,6 +1014,22 @@ void WebContentClient::close_server_if_unused()
     if (!any_detached_close_pending) {
         if (m_detached_page_close_timer)
             m_detached_page_close_timer->stop();
+        // Give in-flight sendBeacon()/keepalive requests started during unload/pagehide a brief grace period
+        // before shutting down the last-tab WebContent process and closing its RequestServer connection.
+        if (m_had_closed_tab_page && !m_keepalive_grace_expired) {
+            Application::process_manager().force_exit_after_timeout(child_id(), keepalive_grace_period_ms + close_server_exit_timeout_ms);
+            if (!m_keepalive_grace_timer) {
+                m_keepalive_grace_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(keepalive_grace_period_ms), [this] {
+                    m_keepalive_grace_expired = true;
+                    close_server_if_unused();
+                });
+            }
+            if (!m_keepalive_grace_timer->is_active())
+                m_keepalive_grace_timer->start();
+            return;
+        }
+        if (m_keepalive_grace_timer)
+            m_keepalive_grace_timer->stop();
         m_requested_close = true;
         async_close_server();
         Application::process_manager().force_exit_after_timeout(child_id(), close_server_exit_timeout_ms);
@@ -1007,6 +1041,7 @@ void WebContentClient::close_server_if_unused()
     if (!m_detached_page_close_timer) {
         m_detached_page_close_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(detached_page_close_timeout_ms), [this] {
             dbgln("Timed out waiting for detached WebContent page close acknowledgement");
+            m_keepalive_grace_expired = true;
             for (auto& page : m_pages)
                 page.value->set_detached_close_pending(false);
             close_server_if_unused();

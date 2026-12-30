@@ -508,6 +508,9 @@ private:
     RefPtr<Core::Timer> m_detached_page_close_timer;
     RefPtr<Core::Timer> m_exit_wait_timer;
     Vector<Function<void(bool exited)>> m_exit_waiters;
+    RefPtr<Core::Timer> m_keepalive_grace_timer;
+    bool m_had_closed_tab_page { false };
+    bool m_keepalive_grace_expired { false };
 
     bool all_tabs_are_hidden() const;
     bool shows_a_tab() const;

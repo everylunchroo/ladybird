@@ -6,9 +6,10 @@
 
 //! The text of one code point, which the platforms match fallback fonts for.
 
-/// The UTF-16 code units of a code point, which can also be a surrogate.
+/// The UTF-16 code units of a code point, optionally followed by a BMP variation selector, which can also be a
+/// surrogate.
 pub(super) struct CodePointText {
-    code_units: [u16; 2],
+    code_units: [u16; 3],
     length: usize,
 }
 
@@ -16,7 +17,7 @@ impl CodePointText {
     pub(super) fn new(code_point: u32) -> Self {
         if code_point < 0x10000 {
             Self {
-                code_units: [code_point as u16, 0],
+                code_units: [code_point as u16, 0, 0],
                 length: 1,
             }
         } else {
@@ -24,10 +25,19 @@ impl CodePointText {
                 code_units: [
                     0xD800 + ((code_point - 0x10000) >> 10) as u16,
                     0xDC00 + ((code_point - 0x10000) & 0x3FF) as u16,
+                    0,
                 ],
                 length: 2,
             }
         }
+    }
+
+    #[cfg(any(feature = "direct-write", test))]
+    pub(super) fn with_variation_selector(code_point: u32, variation_selector: u16) -> Self {
+        let mut text = Self::new(code_point);
+        text.code_units[text.length] = variation_selector;
+        text.length += 1;
+        text
     }
 
     pub(super) fn code_units(&self) -> &[u16] {
@@ -72,5 +82,18 @@ mod tests {
         assert_eq!(text.text_before(1), [0xD83D]);
         assert_eq!(text.text_before(2), [0xD83D, 0xDE00]);
         assert_eq!(text.text_before(3), []);
+    }
+
+    #[test]
+    fn variation_selector_appends_one_code_unit() {
+        let bmp = CodePointText::with_variation_selector(0x2764, 0xFE0F);
+        assert_eq!(bmp.code_units(), [0x2764, 0xFE0F]);
+        assert_eq!(bmp.text_from(1), [0xFE0F]);
+        assert_eq!(bmp.text_before(2), [0x2764, 0xFE0F]);
+
+        let supplementary = CodePointText::with_variation_selector(0x1F600, 0xFE0E);
+        assert_eq!(supplementary.code_units(), [0xD83D, 0xDE00, 0xFE0E]);
+        assert_eq!(supplementary.text_from(2), [0xFE0E]);
+        assert_eq!(supplementary.text_before(3), [0xD83D, 0xDE00, 0xFE0E]);
     }
 }

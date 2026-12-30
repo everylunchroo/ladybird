@@ -726,6 +726,9 @@ pub(crate) fn removing_steps(
 
         // 3. ⌛ Run the internal pause steps for the media element.
         pause_element(tree, element);
+        // AD-HOC: Immediately re-evaluate video sink ticking so a disconnected video element suspends its
+        //         MediaServer decoder instead of waiting for layout/GC.
+        step(tree, element, MediaStep::VideoSinkTickingInputsChanged);
     });
 }
 

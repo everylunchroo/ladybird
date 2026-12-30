@@ -63,6 +63,9 @@ use crate::wire_log::{self, LifecycleEvent, WireStats};
 const CONNECT_TIMEOUT_IN_SECONDS: c_long = 90;
 const ALTERNATIVE_SERVICE_CONNECT_TIMEOUT_IN_SECONDS: c_long = 2;
 const MAX_AIA_FETCHES_PER_REQUEST: usize = 5;
+/// When aborting an incomplete transfer with at least this many unread bytes remaining, forbid connection reuse so
+/// HTTP/2 or HTTP/1.1 connection cleanup does not head-of-line stall subsequent requests.
+const ABORT_FORBID_REUSE_REMAINING_BYTES: i64 = 256 * 1024;
 
 /// How long a request waits for a cache entry while the request that has it open makes no progress.
 pub const WAIT_FOR_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2000,7 +2003,10 @@ impl Request {
         // grammar specified in Section 6.1, and there are no underlying secure transport errors or warnings, the UA
         // MUST either note the host as a Known HSTS Host or update the UA's cached information for the Known HSTS Host.
         let mut hsts_policy = None;
-        if self.url.scheme() == "https" && self.url.host_kind() == HostKind::Domain {
+        if self.url.scheme() == "https"
+            && self.url.host_kind() == HostKind::Domain
+            && !self.may_rely_on_certificate_exception()
+        {
             // If a UA receives more than one STS header field in an HTTP response message over secure transport, then
             // the UA MUST process only the first such header field.
             hsts_policy = self
@@ -2510,9 +2516,10 @@ impl Request {
         if let Some(import) = &self.import {
             return import.may_rely_on_certificate_exception;
         }
-        self.aia_collector
-            .as_ref()
-            .is_some_and(|aia_collector| has_any_certificate_exception(&aia_collector.host, aia_collector.port))
+        self.aia_collector.as_ref().is_some_and(|aia_collector| {
+            aia_collector.accepted_by_certificate_exception.get()
+                || has_any_certificate_exception(&aia_collector.host, aia_collector.port)
+        })
     }
 
     /// Makes the easy handle verify the certificate of the server. Returns false if the request failed over it.
@@ -4662,11 +4669,32 @@ impl Request {
         }
     }
 
+    fn remaining_download_bytes(&self, easy: &Easy) -> Option<i64> {
+        let downloaded = easy.offset_info(CURLINFO_SIZE_DOWNLOAD_T).unwrap_or(0).max(0);
+        let content_length = easy
+            .offset_info(CURLINFO_CONTENT_LENGTH_DOWNLOAD_T)
+            .filter(|&length| length >= 0)
+            .or_else(|| {
+                self.response_headers
+                    .get(b"Content-Length")
+                    .and_then(|value| std::str::from_utf8(&value).ok()?.trim().parse::<i64>().ok())
+                    .filter(|&length| length >= 0)
+            })?;
+        Some(content_length.saturating_sub(downloaded))
+    }
+
     fn detach_curl_handle_from_multi(&mut self) {
         if !self.easy_is_in_multi {
             return;
         }
         if let Some(easy) = &self.easy {
+            if self.curl_result_code.is_none()
+                && self
+                    .remaining_download_bytes(easy)
+                    .is_some_and(|remaining| remaining >= ABORT_FORBID_REUSE_REMAINING_BYTES)
+            {
+                let _ = easy.set_long(CURLOPT_FORBID_REUSE, 1);
+            }
             self.multi.remove(easy);
         }
         self.easy_is_in_multi = false;

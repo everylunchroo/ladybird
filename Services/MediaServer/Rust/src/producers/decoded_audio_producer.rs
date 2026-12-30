@@ -25,7 +25,7 @@ use libmedia_rust::synchronized_wake_handler::{HandlerSlot, SynchronizedWakeHand
 use libmedia_rust::track::Track;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, WaitTimeoutResult};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
 use std::thread::ThreadId;
 
 pub const QUEUE_CAPACITY: usize = 16;
@@ -59,6 +59,9 @@ enum SeekReason {
 struct State {
     requested_state: RequestedState,
 
+    decode_thread_id: Option<ThreadId>,
+    parked_decode_state: Option<DecodeThreadState>,
+
     decoding_debug_info: TrackDecodingDebugInfo,
     decoded_sample_specification_for_debug_info: Option<SampleSpecification>,
 
@@ -74,7 +77,20 @@ struct State {
     auto_suspend_requested: bool,
 }
 
+impl State {
+    fn decode_thread_is_current_thread(&self) -> bool {
+        self.decode_thread_id == Some(std::thread::current().id())
+    }
+}
+
+enum SuspensionOutcome {
+    NotSuspended(DecodeThreadState),
+    Resumed(DecodeThreadState),
+    ParkedAndExit,
+}
+
 struct DecodeThreadState {
+    decode_thread_id: ThreadId,
     demuxer_track_reader: Box<dyn DemuxerTrackReader>,
     sequence: AudioDecoderSequence,
     // Lets the guarded copy be updated only when the format changes.
@@ -83,13 +99,18 @@ struct DecodeThreadState {
     seek_reason: SeekReason,
 }
 
+impl DecodeThreadState {
+    fn is_current_thread(&self) -> bool {
+        self.decode_thread_id == std::thread::current().id()
+    }
+}
+
 struct ThreadData {
     main_thread_event_loop: EventLoopHandle,
 
     mutex: Mutex<State>,
     wait_condition: Condvar,
 
-    decode_thread_id: OnceLock<ThreadId>,
     _demuxer: Arc<dyn Demuxer>,
     demuxer_track_control: Arc<dyn DemuxerTrackControl>,
     track: Track,
@@ -141,40 +162,27 @@ impl DecodedAudioProducer {
         auto_suspend_idle_timeout: Duration,
     ) -> DecoderErrorOr<Arc<DecodedAudioProducer>> {
         let demuxer_track_reader = demuxer.create_context_for_track(track)?;
-        let thread_data = ThreadData::new(
-            main_thread_event_loop,
-            demuxer,
-            demuxer_track_reader.control(),
-            track,
-            auto_suspend_idle_timeout,
-            converter,
-        );
-        let producer = Arc::new(DecodedAudioProducer {
-            thread_data: thread_data.clone(),
-        });
-
-        let mut decode_thread = DecodeThreadState {
+        let demuxer_track_control = demuxer_track_reader.control();
+        let decode_thread = DecodeThreadState {
+            decode_thread_id: std::thread::current().id(),
             demuxer_track_reader,
             sequence: AudioDecoderSequence::new(),
             last_decoded_sample_specification: None,
             decoder_is_draining_before_unavailable_data: false,
             seek_reason: SeekReason::Normal,
         };
-        let thread = std::thread::Builder::new()
-            .name("Audio Decoder".to_string())
-            .spawn(move || {
-                thread_data.register_decode_thread();
-                thread_data.wait_for_start();
-                while !thread_data.should_thread_exit() {
-                    if thread_data.handle_auto_suspension(&mut decode_thread) {
-                        continue;
-                    }
-                    thread_data.handle_seek(&mut decode_thread);
-                    thread_data.push_data_and_decode_a_block(&mut decode_thread);
-                }
-                thread_data.release_decoder(&mut decode_thread);
-            });
-        drop(libmedia_rust::decoder_try_alloc!(thread));
+        let thread_data = ThreadData::new(
+            main_thread_event_loop,
+            demuxer,
+            demuxer_track_control,
+            track,
+            auto_suspend_idle_timeout,
+            converter,
+            decode_thread,
+        );
+        let producer = Arc::new(DecodedAudioProducer {
+            thread_data,
+        });
 
         Ok(producer)
     }
@@ -274,11 +282,14 @@ impl ThreadData {
         track: &Track,
         auto_suspend_idle_timeout: Duration,
         converter: Box<dyn AudioConverter>,
+        decode_state: DecodeThreadState,
     ) -> Arc<ThreadData> {
         let thread_data = Arc::new(ThreadData {
             main_thread_event_loop,
             mutex: Mutex::new(State {
                 requested_state: RequestedState::None,
+                decode_thread_id: None,
+                parked_decode_state: Some(decode_state),
                 decoding_debug_info: TrackDecodingDebugInfo::default(),
                 decoded_sample_specification_for_debug_info: None,
                 queue: VecDeque::new(),
@@ -290,7 +301,6 @@ impl ThreadData {
                 auto_suspend_requested: false,
             }),
             wait_condition: Condvar::new(),
-            decode_thread_id: OnceLock::new(),
             _demuxer: demuxer.clone(),
             demuxer_track_control,
             track: track.clone(),
@@ -369,13 +379,62 @@ impl ThreadData {
         state.downstream_needs_wake = false;
     }
 
-    fn start(&self) {
+    fn spawn_decode_thread_while_locked(self: &Arc<Self>, state: &mut State) {
+        if state.requested_state != RequestedState::Running {
+            return;
+        }
+        let Some(mut decode_thread) = state.parked_decode_state.take() else {
+            return;
+        };
+        let thread_data = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("Audio Decoder".to_string())
+            .spawn(move || {
+                decode_thread.decode_thread_id = std::thread::current().id();
+                thread_data.register_decode_thread(&decode_thread);
+                let mut decode_thread = Some(decode_thread);
+                while !thread_data.should_thread_exit() {
+                    let Some(dt) = decode_thread.take() else {
+                        break;
+                    };
+                    match thread_data.handle_auto_suspension(dt) {
+                        SuspensionOutcome::NotSuspended(mut dt) => {
+                            thread_data.handle_seek(&mut dt);
+                            thread_data.push_data_and_decode_a_block(&mut dt);
+                            decode_thread = Some(dt);
+                        }
+                        SuspensionOutcome::Resumed(dt) => {
+                            decode_thread = Some(dt);
+                        }
+                        SuspensionOutcome::ParkedAndExit => {
+                            return;
+                        }
+                    }
+                }
+                if let Some(mut dt) = decode_thread {
+                    thread_data.release_decoder(&mut dt);
+                    let mut state = thread_data.take_lock();
+                    state.decode_thread_id = None;
+                }
+            });
+        if let Err(error) = spawned {
+            self.invoke_on_main_thread_while_locked(state, move |this| {
+                this.dispatch_error(DecoderError::with_description(
+                    DecoderErrorCategory::Memory,
+                    format!("Failed to start audio decode thread: {error}"),
+                ));
+            });
+        }
+    }
+
+    fn start(self: &Arc<Self>) {
         let mut state = self.take_lock();
         if state.requested_state != RequestedState::None {
             return;
         }
         state.requested_state = RequestedState::Running;
         state.last_consumer_activity = MonotonicTime::now();
+        self.spawn_decode_thread_while_locked(&mut state);
         self.wake();
     }
 
@@ -501,7 +560,7 @@ impl ThreadData {
     }
 
     fn release_decoder(&self, decode_thread: &mut DecodeThreadState) {
-        assert!(self.decode_thread_id_is_current_thread());
+        assert!(decode_thread.is_current_thread());
         let _state = self.take_lock();
         decode_thread.sequence.decoder = None;
     }
@@ -509,13 +568,14 @@ impl ThreadData {
     fn exit(&self) {
         let mut state = self.take_lock();
         state.requested_state = RequestedState::Exit;
+        state.parked_decode_state = None;
         self.demuxer_track_control.set_blocking_reads_aborted_for_track();
         self.wake();
     }
 
     fn peek(&self, callback: &mut dyn FnMut(AudioProducerOutput<'_>)) {
         let mut state = self.take_lock();
-        assert!(!self.decode_thread_id_is_current_thread());
+        assert!(!state.decode_thread_is_current_thread());
         Self::note_consumer_activity_while_locked(&mut state);
         let output = self.peek_while_locked(&state);
         let downstream_needs_wake = is_waiting_for_data(output.status);
@@ -562,7 +622,7 @@ impl ThreadData {
 
     fn consume(&self) {
         let mut state = self.take_lock();
-        assert!(!self.decode_thread_id_is_current_thread());
+        assert!(!state.decode_thread_is_current_thread());
         Self::note_consumer_activity_while_locked(&mut state);
         let Some(head) = state.queue.front() else {
             return;
@@ -599,9 +659,9 @@ impl ThreadData {
         self.dispatch_wake_if_needed_while_locked(state);
     }
 
-    fn seek(&self, timestamp: Duration) {
+    fn seek(self: &Arc<Self>, timestamp: Duration) {
         let mut state = self.take_lock();
-        assert!(!self.decode_thread_id_is_current_thread());
+        assert!(!state.decode_thread_is_current_thread());
         Self::note_consumer_activity_while_locked(&mut state);
         self.seek_id.fetch_add(1, Ordering::SeqCst);
         state.seek_timestamp = timestamp;
@@ -609,21 +669,18 @@ impl ThreadData {
         self.demuxer_track_control.set_blocking_reads_aborted_for_track();
         // The aborted read reports that it stopped blocking only once the decode thread wakes.
         self.demuxer_read_is_blocked.store(false, Ordering::SeqCst);
+        if state.requested_state == RequestedState::Running && state.parked_decode_state.is_some() {
+            state.current_halting_status = PipelineStatus::Pending;
+            state.decoding_debug_info.is_suspended = false;
+            self.spawn_decode_thread_while_locked(&mut state);
+        }
         self.wake();
     }
 
-    fn register_decode_thread(&self) {
-        let _state = self.take_lock();
-        assert!(self.decode_thread_id.set(std::thread::current().id()).is_ok());
-    }
-
-    fn wait_for_start(&self) {
-        let state = self.take_lock();
-        drop(
-            self.wait_condition
-                .wait_while(state, |state| state.requested_state == RequestedState::None)
-                .unwrap(),
-        );
+    fn register_decode_thread(&self, decode_thread: &DecodeThreadState) {
+        let mut state = self.take_lock();
+        assert!(state.decode_thread_id.is_none());
+        state.decode_thread_id = Some(decode_thread.decode_thread_id);
     }
 
     fn should_thread_exit_while_locked(state: &State) -> bool {
@@ -635,11 +692,11 @@ impl ThreadData {
         Self::should_thread_exit_while_locked(&state)
     }
 
-    fn handle_auto_suspension(self: &Arc<Self>, decode_thread: &mut DecodeThreadState) -> bool {
-        assert!(self.decode_thread_id_is_current_thread());
+    fn handle_auto_suspension(self: &Arc<Self>, mut decode_thread: DecodeThreadState) -> SuspensionOutcome {
+        assert!(decode_thread.is_current_thread());
         let mut state = self.take_lock();
         if !state.auto_suspend_requested {
-            return false;
+            return SuspensionOutcome::NotSuspended(decode_thread);
         }
 
         state.queue = VecDeque::new();
@@ -655,19 +712,20 @@ impl ThreadData {
         state.downstream_needs_wake = true;
         self.dispatch_wake_if_needed_while_locked(&mut state);
 
-        loop {
-            if state.requested_state == RequestedState::Exit {
-                return true;
-            }
-            if self.last_processed_seek_id.load(Ordering::Relaxed) != self.seek_id.load(Ordering::SeqCst) {
-                break;
-            }
-            state = self.wait_condition.wait(state).unwrap();
+        if state.requested_state == RequestedState::Exit {
+            state.decode_thread_id = None;
+            return SuspensionOutcome::ParkedAndExit;
         }
-        state.current_halting_status = PipelineStatus::Pending;
-        state.decoding_debug_info.is_suspended = false;
+        if self.last_processed_seek_id.load(Ordering::Relaxed) != self.seek_id.load(Ordering::SeqCst) {
+            state.current_halting_status = PipelineStatus::Pending;
+            state.decoding_debug_info.is_suspended = false;
+            return SuspensionOutcome::Resumed(decode_thread);
+        }
 
-        true
+        // Release the OS thread while suspended; seek() will respawn a thread when decoding resumes.
+        state.decode_thread_id = None;
+        state.parked_decode_state = Some(decode_thread);
+        SuspensionOutcome::ParkedAndExit
     }
 
     fn invoke_on_main_thread_while_locked(
@@ -788,7 +846,7 @@ impl ThreadData {
     }
 
     fn handle_seek(self: &Arc<Self>, decode_thread: &mut DecodeThreadState) {
-        assert!(self.decode_thread_id_is_current_thread());
+        assert!(decode_thread.is_current_thread());
 
         let mut seek_id = self.seek_id.load(Ordering::SeqCst);
         let mut seek_was_externally_requested = seek_id != self.last_processed_seek_id.load(Ordering::Relaxed);
@@ -994,7 +1052,7 @@ impl ThreadData {
     }
 
     fn push_data_and_decode_a_block(self: &Arc<Self>, decode_thread: &mut DecodeThreadState) {
-        assert!(self.decode_thread_id_is_current_thread());
+        assert!(decode_thread.is_current_thread());
 
         // If a prior seek encountered a decoding error, stop here to ensure that the pipeline state stays Error.
         let current_halting_status = self.take_lock().current_halting_status;
@@ -1146,10 +1204,6 @@ impl ThreadData {
         self.wait_condition
             .wait_timeout(state, timeout.to_std_duration())
             .unwrap()
-    }
-
-    fn decode_thread_id_is_current_thread(&self) -> bool {
-        self.decode_thread_id.get() == Some(&std::thread::current().id())
     }
 }
 

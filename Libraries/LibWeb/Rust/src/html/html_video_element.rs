@@ -849,9 +849,14 @@ pub(crate) fn request_rendering_update_for_video_frame_callbacks(main_thread: &m
         return;
     }
     let core = media_core(&video);
-    let may_present_a_frame =
-        core.potentially_playing() || core.has(MEDIA_SEEKING) || core.ready_state.get() < HAVE_CURRENT_DATA;
-    if may_present_a_frame {
+    // Callbacks cannot run before HAVE_CURRENT_DATA; set_ready_state() re-invokes this once a frame is available.
+    if core.ready_state.get() < HAVE_CURRENT_DATA {
+        return;
+    }
+    // SAFETY: The element is live.
+    let has_unreported_frame = unsafe { web_html_video_element_presented_frame_count(video) }
+        != video_core(&video).last_presented_frame_identifier.get();
+    if core.potentially_playing() || core.has(MEDIA_SEEKING) || has_unreported_frame {
         step(main_thread, video, MediaStep::RequestFrame);
     }
 }

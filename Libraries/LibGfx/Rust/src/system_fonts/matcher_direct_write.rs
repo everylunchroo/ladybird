@@ -201,39 +201,47 @@ pub(super) fn match_family_style(family: &Utf16FlyString, style: FfiFaceStyle) -
     match_of(&DirectWrite::of_process()?.match_font_for_family(&family.to_utf16(), style)?)
 }
 
-pub(super) fn match_code_point(
-    code_point: u32,
-    base_family: &Utf16FlyString,
-    style: FfiFaceStyle,
-    prefer_color_emoji: bool,
-) -> Option<SystemFontMatch> {
-    let direct_write = DirectWrite::of_process()?;
-    if code_point > 0x10FFFF {
-        return None;
-    }
+const TEXT_PRESENTATION_SELECTOR: u16 = 0xFE0E;
+const EMOJI_PRESENTATION_SELECTOR: u16 = 0xFE0F;
+const SEGOE_UI_EMOJI_FAMILY: [u16; 14] = [
+    b'S' as u16,
+    b'e' as u16,
+    b'g' as u16,
+    b'o' as u16,
+    b'e' as u16,
+    b' ' as u16,
+    b'U' as u16,
+    b'I' as u16,
+    b' ' as u16,
+    b'E' as u16,
+    b'm' as u16,
+    b'o' as u16,
+    b'j' as u16,
+    b'i' as u16,
+];
 
-    // https://www.unicode.org/reports/tr51/#Emoji_Script
-    // The script subtag Zsye asks for emoji presentation, which DirectWrite gives with a color emoji font.
-    // A base family with a monochrome glyph for the code point would win over the color emoji font, so an emoji search
-    // goes without one.
-    let text = CodePointText::new(code_point);
-    let text_length = text.code_units().len() as u32;
-    let source: IDWriteTextAnalysisSource = FallbackText {
-        text,
-        locale: if prefer_color_emoji {
-            w!("und-Zsye")
-        } else {
-            PCWSTR(direct_write.user_locale.as_ptr())
-        },
-    }
-    .into();
-    let base_family_name = null_terminated(&base_family.to_utf16());
-    let base_family_name = if base_family.is_empty() || prefer_color_emoji {
-        PCWSTR::null()
-    } else {
-        PCWSTR(base_family_name.as_ptr())
+fn font_is_color(font: &IDWriteFont) -> bool {
+    let Ok(font2) = font.cast::<IDWriteFont2>() else {
+        return false;
     };
-    let style = DirectWriteStyle::from(style);
+    // SAFETY: `font2` is a live COM interface queried from `font`.
+    unsafe { font2.IsColorFont().as_bool() }
+}
+
+fn font_has_character(font: &IDWriteFont, code_point: u32) -> bool {
+    // SAFETY: `font` is a live COM interface.
+    unsafe { font.HasCharacter(code_point) }.is_ok_and(|has| has.as_bool())
+}
+
+fn map_characters(
+    direct_write: &DirectWrite,
+    text: CodePointText,
+    locale: PCWSTR,
+    base_family_name: PCWSTR,
+    style: &DirectWriteStyle,
+) -> Option<IDWriteFont> {
+    let text_length = text.code_units().len() as u32;
+    let source: IDWriteTextAnalysisSource = FallbackText { text, locale }.into();
     let mut mapped_length = 0;
     let mut font = None;
     let mut scale = 1.0;
@@ -254,7 +262,78 @@ pub(super) fn match_code_point(
         )
     }
     .ok()?;
-    match_of(&font?)
+    font
+}
+
+pub(super) fn match_code_point(
+    code_point: u32,
+    base_family: &Utf16FlyString,
+    style: FfiFaceStyle,
+    prefer_color_emoji: bool,
+) -> Option<SystemFontMatch> {
+    let direct_write = DirectWrite::of_process()?;
+    if code_point > 0x10FFFF {
+        return None;
+    }
+
+    // https://www.unicode.org/reports/tr51/#Emoji_Script
+    // The script subtag Zsye and emoji variation selector U+FE0F ask DirectWrite for emoji presentation.
+    // A base family with a monochrome glyph for the code point would win over the color emoji font, so an emoji search
+    // goes without one.
+    let base_family_name = null_terminated(&base_family.to_utf16());
+    let base_family_ptr = if base_family.is_empty() || prefer_color_emoji {
+        PCWSTR::null()
+    } else {
+        PCWSTR(base_family_name.as_ptr())
+    };
+    let dw_style = DirectWriteStyle::from(style);
+
+    if prefer_color_emoji {
+        let mut fallback_font = map_characters(
+            direct_write,
+            CodePointText::with_variation_selector(code_point, EMOJI_PRESENTATION_SELECTOR),
+            w!("und-Zsye"),
+            PCWSTR::null(),
+            &dw_style,
+        );
+        // For BMP text-default emoji or keycap bases, DirectWrite may still return a monochrome text font even with
+        // U+FE0F and und-Zsye; prefer Segoe UI Emoji directly if it carries a color glyph for the code point.
+        if !fallback_font.as_ref().is_some_and(font_is_color)
+            && let Some(emoji_font) = direct_write.match_font_for_family(&SEGOE_UI_EMOJI_FAMILY, style)
+            && font_is_color(&emoji_font)
+            && font_has_character(&emoji_font, code_point)
+        {
+            fallback_font = Some(emoji_font);
+        }
+        return match_of(&fallback_font?);
+    }
+
+    let user_locale = PCWSTR(direct_write.user_locale.as_ptr());
+    let mut fallback_font = map_characters(
+        direct_write,
+        CodePointText::new(code_point),
+        user_locale,
+        base_family_ptr,
+        &dw_style,
+    )?;
+
+    // https://www.unicode.org/reports/tr51/#Presentation_Style
+    // Where DirectWrite answers with a color font for a code point asked for in text presentation, retry with the text
+    // presentation selector U+FE0E so it looks for a monochrome glyph instead.
+    if font_is_color(&fallback_font)
+        && let Some(text_font) = map_characters(
+            direct_write,
+            CodePointText::with_variation_selector(code_point, TEXT_PRESENTATION_SELECTOR),
+            user_locale,
+            base_family_ptr,
+            &dw_style,
+        )
+        && font_has_character(&text_font, code_point)
+    {
+        fallback_font = text_font;
+    }
+
+    match_of(&fallback_font)
 }
 
 /// The family that Windows draws its own interface with, such as "Segoe UI".
