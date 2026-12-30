@@ -348,6 +348,7 @@ enum GlyphStorage<T> {
 struct GlyphRange<T> {
     items: Arc<[T]>,
     range: std::ops::Range<usize>,
+    x_origin: f32,
 }
 
 impl<T> Default for GlyphStorage<T> {
@@ -366,15 +367,16 @@ impl<T: Clone> GlyphStorage<T> {
         }
     }
 
-    fn subrange(&self, range: std::ops::Range<usize>) -> Self {
-        let (items, start) = match self {
-            Self::Shared(items) => (items.clone(), 0),
-            Self::Remainder(view) => (view.items.clone(), view.range.start),
-            Self::Owned(items) => (Arc::from(items.as_slice()), 0),
+    fn subrange(&self, range: std::ops::Range<usize>, delta_x: f32) -> Self {
+        let (items, start, x_origin) = match self {
+            Self::Shared(items) => (items.clone(), 0, 0.0),
+            Self::Remainder(view) => (view.items.clone(), view.range.start, view.x_origin),
+            Self::Owned(items) => (Arc::from(items.as_slice()), 0, 0.0),
         };
         Self::Remainder(Box::new(GlyphRange {
             items,
             range: start + range.start..start + range.end,
+            x_origin: x_origin + delta_x,
         }))
     }
 
@@ -590,7 +592,10 @@ impl GlyphBuffer {
         };
         let first = view.items[view.range.start];
         if view.range.start > 0 || !first.is_rtl() {
-            (first.x, first.cluster_start())
+            // Rebase by the cumulative pen advance before the remainder rather than `first.x`,
+            // so a GPOS x-offset on the first glyph of the remainder is preserved instead of
+            // shifting every glyph in the run.
+            (view.x_origin, first.cluster_start())
         } else {
             // A right-to-left run loses glyphs at its visual end. Only the text offsets move.
             (0.0, view.items[view.range.end - 1].cluster_start())
@@ -876,13 +881,14 @@ impl GlyphBuffer {
 
     fn remainder(&self, range: std::ops::Range<usize>) -> Self {
         assert!(!range.is_empty());
+        let delta_x: f32 = self[..range.start].iter().map(|glyph| glyph.advance).sum();
         Self {
-            glyphs: self.glyphs.subrange(range.clone()),
+            glyphs: self.glyphs.subrange(range.clone(), 0.0),
             simple_advance: 0.0,
             placements: self
                 .placements
                 .as_ref()
-                .map(|placements| Box::new(placements.subrange(range))),
+                .map(|placements| Box::new(placements.subrange(range, delta_x))),
             baseline_y: self.baseline_y,
         }
     }
@@ -1570,15 +1576,29 @@ mod glyph_buffer_tests {
     }
 
     #[test]
-    fn a_stored_remainder_from_zero_rebases_left_to_right_placements() {
-        let mut word = GlyphBuffer::from_shaped(&plain_run());
-        word.update_positions(|_, x, _| *x += 0.5);
-        let rest = word.remainder_from(0);
-        assert_eq!(
-            rest.placed().map(|glyph| glyph.cluster_start).collect::<Vec<_>>(),
-            [0, 1, 2]
-        );
-        assert_places_glyphs_as_shaped(&rest, &plain_run());
+    fn a_stored_remainder_preserves_gpos_x_offsets() {
+        let mut shaped = plain_run();
+        shaped[0].x += 0.5;
+        shaped[1].x -= 1.25;
+        let word = GlyphBuffer::from_shaped(&shaped);
+
+        let from_zero = word.remainder_from(0);
+        assert_places_glyphs_as_shaped(&from_zero, &shaped);
+
+        let from_one = word.remainder_from(1);
+        let expected_from_one = [
+            ShapedGlyph {
+                x: -1.25,
+                cluster_start: 0,
+                ..shaped[1]
+            },
+            ShapedGlyph {
+                x: 4.25,
+                cluster_start: 1,
+                ..shaped[2]
+            },
+        ];
+        assert_places_glyphs_as_shaped(&from_one, &expected_from_one);
     }
 
     #[test]

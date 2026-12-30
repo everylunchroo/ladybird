@@ -44,6 +44,7 @@ pub(crate) fn paint_overlay<O: Observer>(recorder: &mut PaintRecorder<'_, O>, pa
                 .uncaptured
                 .canvas_color
                 .blend(recorder.inputs.uncaptured.background_color),
+            |color, role| recorder.recorder.resolve_color(color, role),
         );
         let scroll_node_index = own_scroll_node_index;
         // The scrollbar is recorded thin, and the compositor presents it growing as it is hovered.
@@ -68,7 +69,7 @@ pub(crate) fn paint_overlay<O: Observer>(recorder: &mut PaintRecorder<'_, O>, pa
                 colors.thumb_outline,
                 colors.track,
                 direction == ScrollDirection::Vertical,
-                ForceDarkRole::Background,
+                ForceDarkRole::None,
             );
         }
     }

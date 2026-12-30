@@ -297,6 +297,7 @@ struct TrackStatus {
     link_end_time: Duration,
     packet_duration_parser: AudioPacketDurationParser,
     running_end_units: Option<i64>,
+    expecting_first_audio_packet: bool,
     needs_codec_configuration: bool,
     waiting_for_keyframe: bool,
     reading_seek_preroll_page: bool,
@@ -314,6 +315,7 @@ impl TrackStatus {
             link_end_time: Duration::zero(),
             packet_duration_parser: AudioPacketDurationParser::default(),
             running_end_units: None,
+            expecting_first_audio_packet: true,
             needs_codec_configuration: true,
             waiting_for_keyframe: false,
             reading_seek_preroll_page: false,
@@ -1020,6 +1022,7 @@ fn enter_link(
     status.packet_duration_parser = packet_duration_parser;
     status.assembler.reset();
     status.running_end_units = None;
+    status.expecting_first_audio_packet = true;
     status.needs_codec_configuration = true;
     status.reading_seek_preroll_page = false;
     status.ready_frames.clear();
@@ -1034,11 +1037,16 @@ fn queue_packets(status: &mut TrackStatus, header: &PageHeader, mut packets: Vec
 
     let mut durations: Vec<i64> = Vec::new();
     for packet in &packets {
-        durations.push(packet_duration_in_units(
-            &mut status.packet_duration_parser,
-            &identification,
-            packet,
-        ));
+        let mut duration = packet_duration_in_units(&mut status.packet_duration_parser, &identification, packet);
+        if status.expecting_first_audio_packet {
+            status.expecting_first_audio_packet = false;
+            // https://xiph.org/vorbis/doc/Vorbis_I_spec.html#x1-132000A.2
+            // The first audio packet of a Vorbis stream only primes the overlap-add window and produces no samples.
+            if identification.codec_id == CodecID::Vorbis {
+                duration = 0;
+            }
+        }
+        durations.push(duration);
     }
 
     // A page's granule position is where its last packet ends, which places every packet that completes on it.
@@ -1584,6 +1592,7 @@ impl DemuxerTrackReader for OggTrackReader {
         status.pages.set_position(landing.position);
         status.assembler.reset();
         status.running_end_units = None;
+        status.expecting_first_audio_packet = landing.granule_position.is_none();
         status.ready_frames.clear();
         status.packet_duration_parser.reset();
         status.waiting_for_keyframe = description.track.r#type() == TrackType::Video;

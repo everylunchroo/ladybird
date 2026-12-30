@@ -10,6 +10,7 @@ use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts::{self, NodeShape};
 use crate::painting::display_list::commands::VISUAL_VIEWPORT_NODE_INDEX;
 use crate::painting::ffi::{FfiChromeMetrics, ScrollDirection};
+use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::host::{FfiHitTestQueryCallbacks, RootBackgroundSource};
 use crate::painting::paint_read::{PaintRead, PaintRow};
 use crate::painting::paintable_data::PaintableFlag;
@@ -529,6 +530,7 @@ pub(crate) fn scrollbar_colors_for_paint(
     slot: NodeSlotId,
     root_background_source: RootBackgroundSource,
     canvas_background_color: Color,
+    mut resolve_color: impl FnMut(Color, ForceDarkRole) -> Color,
 ) -> ScrollbarColors {
     let Some(style) = arena.node_style_if_live(slot) else {
         return ScrollbarColors {
@@ -548,15 +550,18 @@ pub(crate) fn scrollbar_colors_for_paint(
     };
     let colors = color_style.inherited_ui().scrollbar_color;
     if !colors.is_auto {
-        let thumb = Color(colors.thumb_color);
+        let thumb = resolve_color(Color(colors.thumb_color), ForceDarkRole::Foreground);
         return ScrollbarColors {
             thumb,
             thumb_outline: thumb.lightened(1.2),
-            track: Color(colors.track_color),
+            track: resolve_color(Color(colors.track_color), ForceDarkRole::Background),
         };
     }
 
-    let background_color = estimated_backdrop_color(arena, slot, root_background_source, canvas_background_color);
+    let background_color = resolve_color(
+        estimated_backdrop_color(arena, slot, root_background_source, canvas_background_color),
+        ForceDarkRole::Background,
+    );
     let black_thumb = Color::from_rgb(0, 0, 0).with_alpha(128);
     let white_thumb = Color::from_rgb(255, 255, 255).with_alpha(128);
     let black_contrast = background_color.contrast_ratio(background_color.blend(black_thumb));

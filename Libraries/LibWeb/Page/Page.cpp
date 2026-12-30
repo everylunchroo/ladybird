@@ -962,17 +962,29 @@ GC::RootVector<GC::Ref<HTML::LocalNavigable>> Page::local_roots() const
     GC::RootVector<GC::Ref<HTML::LocalNavigable>> roots;
     if (!m_top_level_traversable)
         return roots;
-    Function<void(HTML::Navigable&)> collect = [&](HTML::Navigable& navigable) {
+    Function<void(HTML::Navigable&, bool)> collect = [&](HTML::Navigable& navigable, bool inside_local_subtree) {
         if (navigable.has_been_destroyed())
             return;
         if (auto* local_navigable = as_if<HTML::LocalNavigable>(navigable)) {
-            roots.append(*local_navigable);
+            if (!inside_local_subtree)
+                roots.append(*local_navigable);
+            // Traverse through local subtrees as well: a same-site iframe nested inside a cross-site
+            // RemoteNavigable child of this LocalNavigable is also a local root of this page.
+            if (auto document = local_navigable->active_document()) {
+                document->for_each_shadow_including_descendant([&](DOM::Node& node) {
+                    if (auto* container = as_if<HTML::NavigableContainer>(node)) {
+                        if (auto content_navigable = HTML::content_navigable(*container))
+                            collect(*content_navigable, true);
+                    }
+                    return TraversalDecision::Continue;
+                });
+            }
             return;
         }
         for (auto const& child : as<HTML::RemoteNavigable>(navigable).children())
-            collect(*child);
+            collect(*child, false);
     };
-    collect(*m_top_level_traversable);
+    collect(*m_top_level_traversable, false);
     return roots;
 }
 

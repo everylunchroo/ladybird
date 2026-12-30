@@ -34,6 +34,7 @@ bool web_fetch_request_has_body(InfrastructureRequest const*);
 // Called by the Rust-started fetches of Bindings/Rust/src/html and Bindings/Rust/src/service_worker.
 void web_fetch_request_parsed_url(InfrastructureRequest const*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
 void web_fetch_give_request_origin_of_wrapper_world(InfrastructureRequest&, URL::FFI::FfiOrigin const& world_origin);
+void web_fetch_mark_request_from_extension_world(InfrastructureRequest&);
 bool web_fetch_body_has_source(Infrastructure::Body*);
 Infrastructure::Body* web_fetch_body_create_with_stream(Infrastructure::Body*, Streams::ReadableStream*);
 Infrastructure::Body* web_fetch_body_clone(HTML::EnvironmentSettingsObject*, Infrastructure::Body*);
@@ -51,6 +52,11 @@ void web_fetch_give_request_origin_of_wrapper_world(InfrastructureRequest& reque
     auto world_origin = URL::RustIntegration::origin_from_ffi(ffi_world_origin);
     if (request.origin().has<InfrastructureRequest::Origin>() && request.url().origin().is_same_origin(world_origin))
         request.set_origin(move(world_origin));
+}
+
+void web_fetch_mark_request_from_extension_world(InfrastructureRequest& request)
+{
+    request.set_initiated_by_extension_world(true);
 }
 
 using FFI::FfiRequest;

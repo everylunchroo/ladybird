@@ -174,6 +174,21 @@ pub(crate) fn is_search_clear_button(input: NodeRef, node: NodeRef) -> bool {
     shadow_parts(input).and_then(|parts| part(&parts.search_clear_button)) == Some(node)
 }
 
+/// Whether `button` is the file selector button inside the user agent shadow tree of an `<input type="file">`.
+pub(crate) fn is_file_input_button(button: NodeRef) -> bool {
+    let root = button.root();
+    if !root.is_shadow_root() || !root.is_user_agent_internal_shadow_root() {
+        return false;
+    }
+    let Some(input) = root
+        .host()
+        .filter(|host| host.class_id().is_a(NodeClassId::HTMLInputElement))
+    else {
+        return false;
+    };
+    shadow_parts(input).and_then(|parts| part(&parts.file_button)) == Some(button)
+}
+
 fn set_part(member: &NodeMember, node: Option<NodeRef>) {
     member.set(node.map(NodeRef::pointer));
 }
@@ -1275,8 +1290,6 @@ fn create_file_input_shadow_tree(main_thread: &mut MayRunScript<'_>, input: Node
         &[(const { BorrowedString::constant("style") }, "padding-left: 4px;")],
     );
     set_part(&parts.file_label, Some(label));
-
-    show_the_picker_on_click(main_thread, input, button);
 
     update_file_input_shadow_tree(main_thread, input);
 

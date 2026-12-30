@@ -617,7 +617,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_creation_steps(button::creation_steps)
             .with_attribute_change_steps(button::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_activation_behavior(button::activation_behavior)
+            .with_activation_behavior_where(button::activation_behavior, button::has_activation_behavior)
             .with_form_value(button::optional_value)
             .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),

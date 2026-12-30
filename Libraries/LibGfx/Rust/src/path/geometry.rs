@@ -7,7 +7,7 @@
 //! The data of a path: its verbs, the points that they use and the weights of its conics, and the
 //! rules by which the operations of `Path` add to them.
 
-use super::curves::Point;
+use super::curves::{Curve, Point};
 use super::{EllipseRotation, arcs};
 use crate::geometry::FloatPoint;
 use crate::matrix::AffineTransform;
@@ -259,25 +259,79 @@ impl PathGeometry {
         FilledSegments(self.elements())
     }
 
-    /// The bounds of the points of the path, as x, y, width and height. A move that ends the path,
-    /// and that so starts nothing, does not count, unless it is the only point.
+    /// The tight bounds of the path's geometry, as x, y, width and height. Curved segments use
+    /// their exact coordinate extrema rather than control points. A move that ends the path, and
+    /// that so starts nothing, does not count, unless it is the only point.
     pub fn bounding_box(&self) -> [f32; 4] {
         if self.points.is_empty() || !self.has_only_finite_points {
             return [0.0; 4];
         }
-        let mut counted_points = self.points.as_slice();
-        if counted_points.len() > 1 && self.verbs.last() == Some(&PathVerb::Move) {
-            counted_points = &counted_points[..counted_points.len() - 1];
+        let has_curves = self
+            .verbs
+            .iter()
+            .any(|verb| matches!(verb, PathVerb::Quad | PathVerb::Conic | PathVerb::Cubic));
+        if !has_curves {
+            let mut counted_points = self.points.as_slice();
+            if counted_points.len() > 1 && self.verbs.last() == Some(&PathVerb::Move) {
+                counted_points = &counted_points[..counted_points.len() - 1];
+            }
+            let first = counted_points[0];
+            let (mut left, mut top, mut right, mut bottom) = (first.x, first.y, first.x, first.y);
+            for point in &counted_points[1..] {
+                left = left.min(point.x);
+                top = top.min(point.y);
+                right = right.max(point.x);
+                bottom = bottom.max(point.y);
+            }
+            return [left, top, right - left, bottom - top];
         }
-        let first = counted_points[0];
-        let (mut left, mut top, mut right, mut bottom) = (first.x, first.y, first.x, first.y);
-        for point in &counted_points[1..] {
-            left = left.min(point.x);
-            top = top.min(point.y);
-            right = right.max(point.x);
-            bottom = bottom.max(point.y);
+
+        let mut bounds: Option<(f32, f32, f32, f32)> = None;
+        let mut include = |point: FloatPoint| {
+            bounds = Some(match bounds {
+                Some((left, top, right, bottom)) => (
+                    left.min(point.x),
+                    top.min(point.y),
+                    right.max(point.x),
+                    bottom.max(point.y),
+                ),
+                None => (point.x, point.y, point.x, point.y),
+            });
+        };
+
+        for element in self.elements() {
+            match element {
+                PathElement::MoveTo(point) => include(point),
+                PathElement::Close(_) => {}
+                PathElement::Segment(segment) => match segment {
+                    Segment::Line([start, end]) => {
+                        include(start);
+                        include(end);
+                    }
+                    Segment::Quad([start, _, end])
+                    | Segment::Conic([start, _, end], _)
+                    | Segment::Cubic([start, _, _, end]) => {
+                        include(start);
+                        include(end);
+                        let curve = Curve::from_segment(&segment);
+                        for t in curve
+                            .turning_parameters(|point| point.x)
+                            .into_iter()
+                            .chain(curve.turning_parameters(|point| point.y))
+                        {
+                            if t > 0.0 && t < 1.0 {
+                                include(curve.point_at(t).to_float());
+                            }
+                        }
+                    }
+                },
+            }
         }
-        [left, top, right - left, bottom - top]
+
+        match bounds {
+            Some((left, top, right, bottom)) => [left, top, right - left, bottom - top],
+            None => [0.0; 4],
+        }
     }
 
     // Contour building, without the rules of Path for a path that has no current point.

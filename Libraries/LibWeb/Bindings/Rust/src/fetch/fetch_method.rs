@@ -44,13 +44,21 @@ unsafe extern "C" {
     /// Sets the origin of the request to that of its client's wrapper world, if its URL is of that origin.
     fn web_fetch_give_request_origin_of_wrapper_world(request: *mut c_void, world_origin: &FfiOrigin);
 
+    /// Marks the request as initiated from an extension content-script wrapper world.
+    fn web_fetch_mark_request_from_extension_world(request: *mut c_void);
+
     /// The serialized abort reason of the fetch controller, an HTML::IPCSerializationRecord, or null.
     fn web_fetch_controller_serialized_abort_reason(controller: *mut c_void) -> *const c_void;
 }
 
 /// Gives the request of script of the realm the origin of its wrapper world, if the world has one of its own.
 pub(crate) fn give_request_origin_of_wrapper_world(vm: &Vm, request: &CppRequest, realm: Gc<Realm>) {
-    if let Some(world_origin) = wrapper_world_of(vm, realm).origin() {
+    let world = wrapper_world_of(vm, realm);
+    if !world.is_main_world() {
+        // SAFETY: The request is live.
+        unsafe { web_fetch_mark_request_from_extension_world(request.as_ptr()) };
+    }
+    if let Some(world_origin) = world.origin() {
         // SAFETY: The request is live, and the origin is lent for the call.
         FfiOrigin::with_origin(world_origin, |world_origin| unsafe {
             web_fetch_give_request_origin_of_wrapper_world(request.as_ptr(), world_origin);

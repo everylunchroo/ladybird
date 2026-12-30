@@ -142,6 +142,10 @@ static PolicyList const& csp_list_governing_request(Fetch::Infrastructure::Reque
 //          extension's web accessible resources.
 static bool is_exempt_from_fetch_directives(Fetch::Infrastructure::Request const& request)
 {
+    // INTEROP: Fetches initiated by extension content scripts are exempt from the host page's CSP fetch directives.
+    if (request.initiated_by_extension_world())
+        return true;
+
     if (URL::is_extension_scheme(request.current_url().scheme()))
         return true;
 

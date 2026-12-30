@@ -1155,7 +1155,7 @@ impl<'a> Serializer<'a> {
                 attributes
             });
             let shadow_root = is_element
-                .then(|| dom_bindings::shadow_root(cx, node.cell()).map(node_of))
+                .then(|| dom_bindings::author_shadow_root(cx, node.cell()).map(node_of))
                 .flatten();
             let is_shadow_root = is_a(node, NodeClassId::ShadowRoot);
             let is_closed = is_shadow_root && dom_bindings::shadow_root_mode_is_closed(cx, node.cell());

@@ -449,7 +449,8 @@ impl Command {
             ElementEndpoint::GetShadowRoot => {
                 // 4. Let shadow root be element's shadow root.
                 // 5. If shadow root is null, return error with error code no such shadow root.
-                let shadow_root = dom_bindings::shadow_root(cx, element.cell()).ok_or_else(|| {
+                // User-agent internal shadow roots must not be exposed via WebDriver.
+                let shadow_root = dom_bindings::author_shadow_root(cx, element.cell()).ok_or_else(|| {
                     let reference = String::from_utf8_lossy(reference);
                     let message = format!("Element with ID '{reference}' does not have a shadow root");
                     WebDriverError::new(ErrorCode::NoSuchShadowRoot, message)

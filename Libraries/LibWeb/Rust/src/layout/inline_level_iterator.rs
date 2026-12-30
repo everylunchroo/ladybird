@@ -1139,7 +1139,7 @@ impl Item {
             consumed += glyph.length_in_code_units();
             at_split
         })?;
-        let split_x = run.glyphs.placed().nth(split_glyph_index)?.x;
+        let split_x: f32 = run.glyphs[..split_glyph_index].iter().map(|glyph| glyph.advance).sum();
         Some(OwnedGlyphRun {
             glyphs: run.glyphs.remainder_from(split_glyph_index),
             width: f64::from(run.width) - f64::from(split_x),
@@ -1249,13 +1249,15 @@ impl Item {
         let leading_edge_inline_size = self.margin_start + self.border_start + self.padding_start;
         let mut split: Option<(usize, usize)> = None;
         let mut code_units = run.glyphs[0].length_in_code_units();
+        let mut pen_x = run.glyphs[0].advance;
         for (glyph_index, placed) in run.glyphs.placed().enumerate().skip(1) {
             if placed.glyph.length_in_code_units() == 0 {
+                pen_x += placed.glyph.advance;
                 continue;
             }
             let offset = self.offset_in_node + code_units;
             if segmenter.next_boundary(offset, true) == Some(offset) {
-                let prefix_inline_size = CssPixels::nearest_value_for_f32(placed.x);
+                let prefix_inline_size = CssPixels::nearest_value_for_f32(pen_x);
                 if leading_edge_inline_size + prefix_inline_size > max_border_box_inline_size {
                     if split.is_none() && take_first_grapheme_when_none_fits {
                         split = Some((glyph_index, code_units));
@@ -1265,11 +1267,12 @@ impl Item {
                 split = Some((glyph_index, code_units));
             }
             code_units += placed.glyph.length_in_code_units();
+            pen_x += placed.glyph.advance;
         }
         let (split_glyph_index, split_code_units) = split?;
 
         let mut prefix = self.take_owned_glyph_run(prepared);
-        let split_x = prefix.glyphs.placed().nth(split_glyph_index)?.x;
+        let split_x: f32 = prefix.glyphs[..split_glyph_index].iter().map(|glyph| glyph.advance).sum();
         let remainder_glyphs = prefix.glyphs.remainder_from(split_glyph_index);
         prefix.glyphs.truncate(split_glyph_index);
         let remainder = OwnedGlyphRun {

@@ -352,6 +352,7 @@ NonnullRefPtr<Request> Request::clone() const
     new_request->set_url_list(m_url_list);
     new_request->set_redirect_count(m_redirect_count);
     new_request->set_redirected_by_extension(m_redirected_by_extension);
+    new_request->set_initiated_by_extension_world(m_initiated_by_extension_world);
     new_request->set_response_tainting(m_response_tainting);
     new_request->set_prevent_no_cache_cache_control_header_modification(m_prevent_no_cache_cache_control_header_modification);
     new_request->set_done(m_done);

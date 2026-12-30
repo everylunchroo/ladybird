@@ -545,7 +545,15 @@ ErrorOr<InterceptionOverrides, Error> deserialize_interception_overrides(StringV
             if (cookie.get_bool("httpOnly"sv).value_or(false))
                 serialized.append(";HttpOnly"sv);
             // 10. If protocol cookie contains "sameSite":
-            append_attribute("sameSite"sv, "SameSite"sv);
+            if (auto same_site = cookie.get_string("sameSite"sv); same_site.has_value()) {
+                // Per WebDriver BiDi, "default" omits the SameSite attribute; normalize known values.
+                if (*same_site == "strict"sv)
+                    serialized.append(";SameSite=Strict"sv);
+                else if (*same_site == "lax"sv)
+                    serialized.append(";SameSite=Lax"sv);
+                else if (*same_site == "none"sv)
+                    serialized.append(";SameSite=None"sv);
+            }
             if (!HTTP::is_header_value(serialized.string_view()))
                 return invalid_argument("Invalid Set-Cookie header"sv);
             set_cookie_values.append(serialized.to_byte_string());

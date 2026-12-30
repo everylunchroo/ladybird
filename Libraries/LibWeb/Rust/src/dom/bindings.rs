@@ -6148,6 +6148,12 @@ pub fn shadow_root(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
     element.shadow_root()
 }
 
+/// The author-attached shadow root of the element, excluding user-agent internal shadow roots.
+#[inline(always)]
+pub fn author_shadow_root(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
+    shadow_root(cx, this).filter(|shadow_root| !shadow_root.is_user_agent_internal_shadow_root())
+}
+
 pub fn ensure_input_shadow_tree(cx: impl OnMainThread, this: &NodeCell) {
     let (mut main_thread, element) = may_run_script_and_node(cx, this);
     if element.class_id() == NodeClassId::HTMLInputElement {

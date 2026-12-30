@@ -44,8 +44,8 @@ impl ClipData {
         if integral_rect.to_float() == self.rect {
             return self.corner_radii.contains_int_point(
                 IntPoint {
-                    x: point.x as i32,
-                    y: point.y as i32,
+                    x: point.x.floor() as i32,
+                    y: point.y.floor() as i32,
                 },
                 integral_rect,
             );
@@ -1832,5 +1832,17 @@ mod tests {
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         assert_eq!(tree.resolve_sticky_offsets(&[]), vec![(sticky, FloatPoint::default())]);
+    }
+
+    #[test]
+    fn clip_data_contains_floors_negative_fractional_coordinates() {
+        let clip = ClipData {
+            rect: FloatRect::new(0.0, 0.0, 10.0, 10.0),
+            corner_radii: libgfx_rust::CornerRadii::default(),
+            mode: ClipMode::Intersect,
+        };
+        assert!(!clip.contains(FloatPoint { x: -0.5, y: 5.0 }));
+        assert!(!clip.contains(FloatPoint { x: 5.0, y: -0.25 }));
+        assert!(clip.contains(FloatPoint { x: 0.5, y: 0.5 }));
     }
 }

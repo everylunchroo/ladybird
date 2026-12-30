@@ -1343,4 +1343,25 @@ mod tests {
 
         assert_vertices(&Path::new(), &[]);
     }
+
+    #[test]
+    fn bounding_box_of_curved_segments_uses_curve_extrema() {
+        let mut quad = Path::new();
+        quad.move_to(point(0.0, 0.0));
+        quad.quadratic_bezier_curve_to(point(50.0, 100.0), point(100.0, 0.0));
+        let [x, y, width, height] = quad.bounding_box();
+        assert_approximately(x, 0.0, 1e-4);
+        assert_approximately(y, 0.0, 1e-4);
+        assert_approximately(width, 100.0, 1e-4);
+        assert_approximately(height, 50.0, 1e-4);
+
+        let mut cubic = Path::new();
+        cubic.move_to(point(0.0, 0.0));
+        cubic.cubic_bezier_curve_to(point(0.0, 100.0), point(100.0, 100.0), point(100.0, 0.0));
+        let [x, y, width, height] = cubic.bounding_box();
+        assert_approximately(x, 0.0, 1e-4);
+        assert_approximately(y, 0.0, 1e-4);
+        assert_approximately(width, 100.0, 1e-4);
+        assert_approximately(height, 75.0, 1e-4);
+    }
 }

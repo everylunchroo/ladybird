@@ -356,6 +356,9 @@ public:
     [[nodiscard]] bool redirected_by_extension() const { return m_redirected_by_extension; }
     void set_redirected_by_extension(bool value) { m_redirected_by_extension = value; }
 
+    [[nodiscard]] bool initiated_by_extension_world() const { return m_initiated_by_extension_world; }
+    void set_initiated_by_extension_world(bool value) { m_initiated_by_extension_world = value; }
+
     [[nodiscard]] u8 redirect_count() const { return m_redirect_count; }
     void set_redirect_count(u8 redirect_count) { m_redirect_count = redirect_count; }
 
@@ -636,6 +639,7 @@ private:
     // NOTE: '4.4. HTTP-redirect fetch' infers a limit of 20.
     u8 m_redirect_count { 0 };
     bool m_redirected_by_extension { false };
+    bool m_initiated_by_extension_world { false };
 
     // https://fetch.spec.whatwg.org/#concept-request-response-tainting
     // A request has an associated response tainting, which is "basic", "cors", or "opaque". Unless stated otherwise,

@@ -520,6 +520,47 @@ fn demuxer_places_the_last_opus_page_after_a_page_within_the_pre_skip() {
 }
 
 #[test]
+fn demuxer_does_not_trim_last_128_samples_of_single_page_vorbis_stream() {
+    let mut identification_header = [0u8; 30];
+    identification_header[..7].copy_from_slice(b"\x01vorbis");
+    identification_header[11] = 1;
+    identification_header[12..16].copy_from_slice(&44100u32.to_le_bytes());
+    // Short block 256 (2^8), long block 2048 (2^11).
+    identification_header[28] = (11 << 4) | 8;
+    identification_header[29] = 1;
+
+    let comment_header = b"\x03vorbis";
+    // Minimal setup header with 1 short-block mode (mode 0) and framing bit, parsed backwards by PacketDurationParser.
+    let mut setup_header = Vec::from(&b"\x05vorbis"[..]);
+    // 6-bit mode_count - 1 = 0, 1-bit blockflag = 0, 16-bit window = 0, 16-bit transform = 0, 8-bit mapping = 0, 1-bit framing = 1.
+    // Total 48 bits = 6 bytes: 47 zero bits followed by framing bit 1 at bit 47 (MSB of byte 5 = 0x80).
+    setup_header.extend_from_slice(&[0, 0, 0, 0, 0, 0x80]);
+
+    // First audio packet outputs 0 samples; each of the next 3 short-block packets outputs 128 samples -> 384 total.
+    let short_packet: &[u8] = &[0x00];
+    let mut data = serialize_page(0x02, 0, 0, &[&identification_header]);
+    data.extend(serialize_page(0, 0, 1, &[comment_header, &setup_header]));
+    data.extend(serialize_page(
+        0x04,
+        384,
+        2,
+        &[short_packet, short_packet, short_packet, short_packet],
+    ));
+
+    let demuxer = demuxer_for(&data).unwrap();
+    let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Audio);
+    let frames = read_every_frame(&mut *reader);
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0].duration(), Duration::zero());
+    let last = frames.last().unwrap();
+    assert_eq!(last.trailing_discard(), Duration::zero());
+    assert_eq!(
+        last.presentation_timestamp() + last.duration(),
+        time_of_sample(384, 44100)
+    );
+}
+
+#[test]
 fn demuxer_reads_theora_frames_and_their_keyframes() {
     let demuxer = demuxer_for(&read_fixture("Ogg/theora_vorbis_10fps.ogg")).unwrap();
     let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Video);

@@ -1427,13 +1427,21 @@ fn draw_line<Painter: ReplayPainter + ?Sized>(painter: &mut Painter, command: &D
         }
     };
     let thickness = command.thickness as f32;
+    if thickness <= 0.0 {
+        return;
+    }
     let (cap_style, intervals) = match command.style {
         LineStyle::Solid => (CapStyle::Butt, None),
         LineStyle::Dotted => {
-            let interval = distance / (distance / (thickness * 2.0)).floor();
-            // A dot at the very end of the line is only drawn once the line reaches a little past it.
-            to = to + direction.scaled(interval / 2.0);
-            (CapStyle::Round, Some([0.0, interval]))
+            if distance == 0.0 {
+                (CapStyle::Round, None)
+            } else {
+                let dot_count = (distance / (thickness * 2.0)).floor().max(1.0);
+                let interval = distance / dot_count;
+                // A dot at the very end of the line is only drawn once the line reaches a little past it.
+                to = to + direction.scaled(interval / 2.0);
+                (CapStyle::Round, Some([0.0, interval]))
+            }
         }
         LineStyle::Dashed => {
             let length = distance + thickness;

@@ -390,7 +390,10 @@ ErrorOr<JsonValue, Client::WrappedError> Client::read_body_as_json(HTTP::HttpReq
     if (content_length == 0)
         return JsonValue {};
 
-    return TRY(JsonValue::from_string(request.body()));
+    auto parsed = JsonValue::from_string(request.body());
+    if (parsed.is_error())
+        return Error::from_code(ErrorCode::InvalidArgument, "Request body is not valid JSON"sv);
+    return parsed.release_value();
 }
 
 ErrorOr<Client::ResponsePromise, Client::WrappedError> Client::handle_request(HTTP::HttpRequest const& request, JsonValue body)

@@ -293,6 +293,13 @@ fn determine_if_a_command_is_valid_for_a_target(command: &ak::Utf16String, targe
     target.class_id() == NodeClassId::HTMLDialogElement && dialog::is_valid_command(command)
 }
 
+/// Whether `button` has activation behavior of its own.
+/// The internal file selector button of `<input type="file">` yields activation to its host input so that
+/// `preventDefault()` on click listeners on the input or its ancestors cancels opening the file picker.
+pub(crate) fn has_activation_behavior(_main_thread: &MainThread<'_>, button: NodeRef) -> bool {
+    !crate::html::input_shadow_tree::is_file_input_button(button)
+}
+
 /// The activation behavior of button elements.
 /// https://html.spec.whatwg.org/multipage/form-elements.html#the-button-element:activation-behaviour
 pub(crate) fn activation_behavior(
