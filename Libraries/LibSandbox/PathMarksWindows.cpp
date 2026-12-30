@@ -7,6 +7,7 @@
 #include <AK/Format.h>
 #include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
+#include <AK/Utf16View.h>
 #include <AK/Vector.h>
 #include <LibCore/System.h>
 #include <LibSandbox/ReadablePathsWindows.h>
@@ -217,8 +218,33 @@ ErrorOr<void> mark_paths_for_helper(Policy const& policy, HelperTokens const& to
     };
 
     // A helper loads libraries after it has started as well, from where its own executable is. That is where the
-    // executable of this process is.
-    mark(LexicalPath::dirname(TRY(Core::System::current_executable_path())), Access::ReadAndExecute);
+    // executable of this process is. Resolve through any NTFS junction so versioned side-by-side installs open the
+    // actual version directory even after a live swap of `current`.
+    auto executable_path = TRY(Core::System::current_executable_path());
+    auto logical_directory = LexicalPath::dirname(executable_path);
+    mark(logical_directory, Access::ReadAndExecute);
+    if (auto wide_executable = to_wide_string(executable_path); !wide_executable.is_error()) {
+        HANDLE file = CreateFileW(wide_executable.value().data(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            ScopeGuard close_file = [&] { CloseHandle(file); };
+            if (DWORD required = GetFinalPathNameByHandleW(file, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS); required > 0) {
+                Vector<wchar_t> resolved;
+                resolved.resize(required);
+                if (DWORD length = GetFinalPathNameByHandleW(file, resolved.data(), required, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS); length > 0 && length < required) {
+                    if (auto utf8 = Utf16View { reinterpret_cast<char16_t const*>(resolved.data()), length }.to_utf8(); !utf8.is_error()) {
+                        auto real_path = utf8.value().to_byte_string();
+                        if (real_path.starts_with("\\\\?\\UNC\\"sv))
+                            real_path = ByteString::formatted("\\\\{}", real_path.substring_view(8));
+                        else if (real_path.starts_with("\\\\?\\"sv))
+                            real_path = real_path.substring(4);
+                        auto real_directory = LexicalPath::dirname(real_path);
+                        if (real_directory != logical_directory)
+                            mark(real_directory, Access::ReadAndExecute);
+                    }
+                }
+            }
+        }
+    }
 
     for (auto const& path : policy.paths) {
         if (!path.path.is_empty())

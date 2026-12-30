@@ -13,6 +13,11 @@
 #include <LibCore/System.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/WebView/Utilities.h>
+#if defined(AK_OS_WINDOWS)
+#    include <AK/ScopeGuard.h>
+#    include <AK/Utf16View.h>
+#    include <AK/Windows.h>
+#endif
 
 #define TOKENCAT(x, y) x##y
 #define STRINGIFY(x) TOKENCAT(x, sv)
@@ -28,6 +33,7 @@ static constexpr auto libexec_path = "libexec"sv;
 
 ByteString& s_ladybird_resource_root = *new ByteString;
 static auto& s_ladybird_binary_path = *new Optional<ByteString>;
+static auto& s_resolved_application_directory = *new Optional<ByteString>;
 static auto& s_helper_process_directory_for_testing = *new Optional<ByteString>;
 
 Optional<ByteString>& s_mach_server_name = *new Optional<ByteString>;
@@ -49,13 +55,66 @@ ByteString mach_server_name_for_process(StringView process_name, pid_t pid)
     return ByteString::formatted("org.ladybird.{}.helper.{}", process_name, pid);
 }
 
+#if defined(AK_OS_WINDOWS)
+static ByteString resolve_real_path_windows(ByteString const& path)
+{
+    auto wide_path = to_wide_string(path);
+    if (wide_path.is_error())
+        return path;
+
+    HANDLE handle = CreateFileW(
+        wide_path.value().data(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return path;
+    ScopeGuard close_handle = [&] { CloseHandle(handle); };
+
+    DWORD required_length = GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (required_length == 0)
+        return path;
+
+    Vector<wchar_t> resolved;
+    resolved.resize(required_length);
+    DWORD length = GetFinalPathNameByHandleW(handle, resolved.data(), required_length, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length == 0 || length >= required_length)
+        return path;
+
+    auto utf8 = Utf16View { reinterpret_cast<char16_t const*>(resolved.data()), length }.to_utf8();
+    if (utf8.is_error())
+        return path;
+
+    auto resolved_bytes = utf8.value().to_byte_string();
+    if (resolved_bytes.starts_with("\\\\?\\UNC\\"sv))
+        return ByteString::formatted("\\\\{}", resolved_bytes.substring_view(8));
+    if (resolved_bytes.starts_with("\\\\?\\"sv))
+        return resolved_bytes.substring(4);
+    return resolved_bytes;
+}
+#endif
+
 static ErrorOr<ByteString> application_directory()
 {
     if (s_ladybird_binary_path.has_value())
         return *s_ladybird_binary_path;
 
+#if defined(AK_OS_WINDOWS)
+    // Pin the real versioned directory at startup so an atomic swap of the `current` junction cannot cause a running
+    // browser or Hub to spawn helper processes or load resources from a newer, ABI-mismatched version.
+    if (s_resolved_application_directory.has_value())
+        return *s_resolved_application_directory;
+
+    auto current_executable_path = resolve_real_path_windows(TRY(Core::System::current_executable_path()));
+    s_resolved_application_directory = LexicalPath::dirname(current_executable_path);
+    return *s_resolved_application_directory;
+#else
     auto current_executable_path = TRY(Core::System::current_executable_path());
     return LexicalPath::dirname(current_executable_path);
+#endif
 }
 
 [[gnu::used]] static LexicalPath find_prefix(LexicalPath const& application_directory);
@@ -73,6 +132,7 @@ static LexicalPath find_prefix(LexicalPath const& application_directory)
 void platform_init(Optional<ByteString> ladybird_binary_path)
 {
     s_ladybird_binary_path = move(ladybird_binary_path);
+    s_resolved_application_directory = {};
 
     s_ladybird_resource_root = [] {
         auto app_dir = MUST(application_directory());
