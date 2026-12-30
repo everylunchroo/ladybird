@@ -259,10 +259,31 @@ impl PathGeometry {
         FilledSegments(self.elements())
     }
 
+    /// The bounds of the points of the path, as x, y, width and height. A move that ends the path,
+    /// and that so starts nothing, does not count, unless it is the only point.
+    pub fn bounding_box(&self) -> [f32; 4] {
+        if self.points.is_empty() || !self.has_only_finite_points {
+            return [0.0; 4];
+        }
+        let mut counted_points = self.points.as_slice();
+        if counted_points.len() > 1 && self.verbs.last() == Some(&PathVerb::Move) {
+            counted_points = &counted_points[..counted_points.len() - 1];
+        }
+        let first = counted_points[0];
+        let (mut left, mut top, mut right, mut bottom) = (first.x, first.y, first.x, first.y);
+        for point in &counted_points[1..] {
+            left = left.min(point.x);
+            top = top.min(point.y);
+            right = right.max(point.x);
+            bottom = bottom.max(point.y);
+        }
+        [left, top, right - left, bottom - top]
+    }
+
     /// The tight bounds of the path's geometry, as x, y, width and height. Curved segments use
     /// their exact coordinate extrema rather than control points. A move that ends the path, and
     /// that so starts nothing, does not count, unless it is the only point.
-    pub fn bounding_box(&self) -> [f32; 4] {
+    pub fn tight_bounding_box(&self) -> [f32; 4] {
         if self.points.is_empty() || !self.has_only_finite_points {
             return [0.0; 4];
         }
@@ -271,24 +292,12 @@ impl PathGeometry {
             .iter()
             .any(|verb| matches!(verb, PathVerb::Quad | PathVerb::Conic | PathVerb::Cubic));
         if !has_curves {
-            let mut counted_points = self.points.as_slice();
-            if counted_points.len() > 1 && self.verbs.last() == Some(&PathVerb::Move) {
-                counted_points = &counted_points[..counted_points.len() - 1];
-            }
-            let first = counted_points[0];
-            let (mut left, mut top, mut right, mut bottom) = (first.x, first.y, first.x, first.y);
-            for point in &counted_points[1..] {
-                left = left.min(point.x);
-                top = top.min(point.y);
-                right = right.max(point.x);
-                bottom = bottom.max(point.y);
-            }
-            return [left, top, right - left, bottom - top];
+            return self.bounding_box();
         }
 
         let mut bounds: Option<(f32, f32, f32, f32)> = None;
-        let mut include = |point: FloatPoint| {
-            bounds = Some(match bounds {
+        let include = |bounds: &mut Option<(f32, f32, f32, f32)>, point: FloatPoint| {
+            *bounds = Some(match *bounds {
                 Some((left, top, right, bottom)) => (
                     left.min(point.x),
                     top.min(point.y),
@@ -299,20 +308,25 @@ impl PathGeometry {
             });
         };
 
-        for element in self.elements() {
+        let mut elements = self.elements().peekable();
+        while let Some(element) = elements.next() {
             match element {
-                PathElement::MoveTo(point) => include(point),
+                PathElement::MoveTo(point) => {
+                    if elements.peek().is_some() || bounds.is_none() {
+                        include(&mut bounds, point);
+                    }
+                }
                 PathElement::Close(_) => {}
                 PathElement::Segment(segment) => match segment {
                     Segment::Line([start, end]) => {
-                        include(start);
-                        include(end);
+                        include(&mut bounds, start);
+                        include(&mut bounds, end);
                     }
                     Segment::Quad([start, _, end])
                     | Segment::Conic([start, _, end], _)
                     | Segment::Cubic([start, _, _, end]) => {
-                        include(start);
-                        include(end);
+                        include(&mut bounds, start);
+                        include(&mut bounds, end);
                         let curve = Curve::from_segment(&segment);
                         for t in curve
                             .turning_parameters(|point| point.x)
@@ -320,7 +334,7 @@ impl PathGeometry {
                             .chain(curve.turning_parameters(|point| point.y))
                         {
                             if t > 0.0 && t < 1.0 {
-                                include(curve.point_at(t).to_float());
+                                include(&mut bounds, curve.point_at(t).to_float());
                             }
                         }
                     }

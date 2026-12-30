@@ -317,6 +317,10 @@ impl Path {
         self.geometry.bounding_box()
     }
 
+    pub fn tight_bounding_box(&self) -> [f32; 4] {
+        self.geometry.tight_bounding_box()
+    }
+
     pub fn length(&self) -> f32 {
         measure::length(&self.geometry)
     }
@@ -1349,7 +1353,7 @@ mod tests {
         let mut quad = Path::new();
         quad.move_to(point(0.0, 0.0));
         quad.quadratic_bezier_curve_to(point(50.0, 100.0), point(100.0, 0.0));
-        let [x, y, width, height] = quad.bounding_box();
+        let [x, y, width, height] = quad.tight_bounding_box();
         assert_approximately(x, 0.0, 1e-4);
         assert_approximately(y, 0.0, 1e-4);
         assert_approximately(width, 100.0, 1e-4);
@@ -1358,7 +1362,7 @@ mod tests {
         let mut cubic = Path::new();
         cubic.move_to(point(0.0, 0.0));
         cubic.cubic_bezier_curve_to(point(0.0, 100.0), point(100.0, 100.0), point(100.0, 0.0));
-        let [x, y, width, height] = cubic.bounding_box();
+        let [x, y, width, height] = cubic.tight_bounding_box();
         assert_approximately(x, 0.0, 1e-4);
         assert_approximately(y, 0.0, 1e-4);
         assert_approximately(width, 100.0, 1e-4);

@@ -446,7 +446,7 @@ pub(crate) fn shape_text(
     let text_length = text.len();
 
     let mut glyphs = Vec::with_capacity(glyph_count);
-    let mut point_x = 0.0f32;
+    let mut point_x = 0.0f64;
     let mut point_y = 0.0f32;
     let mut requires_context_for_breaks = false;
 
@@ -519,7 +519,7 @@ pub(crate) fn shape_text(
         };
         requires_context_for_breaks |=
             glyph_length > 1 || (harfbuzz::glyph_info_glyph_flags(info) & harfbuzz::GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
-        let x = (point_x - 0.0) + position.x_offset as f32 / TEXT_SHAPING_RESOLUTION;
+        let x = point_x as f32 + position.x_offset as f32 / TEXT_SHAPING_RESOLUTION;
         let y = (point_y - ascent) + position.y_offset.wrapping_neg() as f32 / TEXT_SHAPING_RESOLUTION;
 
         // https://drafts.csswg.org/css-text-3/#letter-spacing-property
@@ -565,12 +565,12 @@ pub(crate) fn shape_text(
             continue;
         }
 
-        point_x += position.x_advance as f32 / TEXT_SHAPING_RESOLUTION;
+        point_x += f64::from(position.x_advance as f32 / TEXT_SHAPING_RESOLUTION);
         point_y += position.y_advance.wrapping_neg() as f32 / TEXT_SHAPING_RESOLUTION;
 
         // INTEROP: The spec says that we "really should not" apply letter-spacing to the trailing edge of a line, but
         //          we do. https://drafts.csswg.org/css-text/#example-7880704e
-        point_x += extra_advance;
+        point_x += f64::from(extra_advance);
         point_y += 0.0;
 
         if info.cluster as usize >= first_trailing_whitespace_offset {
@@ -583,7 +583,7 @@ pub(crate) fn shape_text(
 
     Shape {
         glyphs,
-        width: point_x,
+        width: point_x as f32,
         trailing_whitespace_length_in_code_units,
         trailing_whitespace_advance,
         trailing_ascii_whitespace_advance,

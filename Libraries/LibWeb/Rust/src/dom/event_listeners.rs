@@ -474,13 +474,12 @@ fn invalidate_compositor_wheel_event_listener_state(
                 .add_flags(DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER);
         }
         // Adding or removing wheel listeners on a detached node cannot affect hit-testing or
-        // compositor scrolling until the node is connected, when derive_state_after_tree_change
-        // updates its subtree and notifies the compositor.
-        if !node.is_connected() {
-            return;
+        // repainting its subtree until it is connected, when derive_state_after_tree_change
+        // updates its subtree, while the compositor still observes listener state invalidation.
+        if node.is_connected() {
+            blocking_wheel_handlers::update_state_for_subtree(main_thread, node);
+            set_needs_repaint_and_hit_test(main_thread, node);
         }
-        blocking_wheel_handlers::update_state_for_subtree(main_thread, node);
-        set_needs_repaint_and_hit_test(main_thread, node);
     }
     notify_connected_blocking_wheel_state_changed(main_thread, document);
 }

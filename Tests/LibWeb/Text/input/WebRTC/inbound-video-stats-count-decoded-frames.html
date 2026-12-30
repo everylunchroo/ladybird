@@ -4,6 +4,8 @@
 <script>
 // https://w3c.github.io/webrtc-stats/#dom-rtcinboundrtpstreamstats-framesdecoded
 promiseTest(async () => {
+    // Use numeric host candidates so this loopback test does not depend on mDNS multicast.
+    await internals.setPermission("microphone", "granted");
     const canvas = document.createElement("canvas");
     canvas.width = 64;
     canvas.height = 64;

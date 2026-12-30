@@ -183,10 +183,10 @@ impl GlyphPlacement {
         }
     }
 
-    fn place(self, glyph: DrawGlyph, x_origin: f32, cluster_origin: u32) -> PlacedGlyph {
+    fn place(self, glyph: DrawGlyph, x_origin: f64, cluster_origin: u32) -> PlacedGlyph {
         PlacedGlyph {
             glyph,
-            x: self.x - x_origin,
+            x: (f64::from(self.x) - x_origin) as f32,
             y: self.y,
             cluster_start: self.cluster_start().saturating_sub(cluster_origin),
             is_rtl: self.is_rtl(),
@@ -304,6 +304,7 @@ pub struct PlacedGlyphs<'a> {
     glyphs: std::slice::Iter<'a, DrawGlyph>,
     placements: Option<std::slice::Iter<'a, GlyphPlacement>>,
     pen: f32,
+    placement_x_origin: f64,
     next_cluster_start: u32,
     baseline_y: f32,
 }
@@ -315,7 +316,7 @@ impl Iterator for PlacedGlyphs<'_> {
     fn next(&mut self) -> Option<PlacedGlyph> {
         let glyph = *self.glyphs.next()?;
         if let Some(placements) = &mut self.placements {
-            return Some(placements.next()?.place(glyph, self.pen, self.next_cluster_start));
+            return Some(placements.next()?.place(glyph, self.placement_x_origin, self.next_cluster_start));
         }
         let placed = PlacedGlyph {
             glyph,
@@ -348,7 +349,7 @@ enum GlyphStorage<T> {
 struct GlyphRange<T> {
     items: Arc<[T]>,
     range: std::ops::Range<usize>,
-    x_origin: f32,
+    x_origin: f64,
 }
 
 impl<T> Default for GlyphStorage<T> {
@@ -367,7 +368,7 @@ impl<T: Clone> GlyphStorage<T> {
         }
     }
 
-    fn subrange(&self, range: std::ops::Range<usize>, delta_x: f32) -> Self {
+    fn subrange(&self, range: std::ops::Range<usize>, delta_x: f64) -> Self {
         let (items, start, x_origin) = match self {
             Self::Shared(items) => (items.clone(), 0, 0.0),
             Self::Remainder(view) => (view.items.clone(), view.range.start, view.x_origin),
@@ -576,17 +577,18 @@ impl GlyphBuffer {
     #[inline]
     #[must_use]
     pub fn placed(&self) -> PlacedGlyphs<'_> {
-        let (pen, next_cluster_start) = self.placement_origin();
+        let (placement_x_origin, next_cluster_start) = self.placement_origin();
         PlacedGlyphs {
             glyphs: self.glyphs.as_slice().iter(),
             placements: self.placements.as_ref().map(|placements| placements.as_slice().iter()),
-            pen,
+            pen: 0.0,
+            placement_x_origin,
             next_cluster_start,
             baseline_y: self.baseline_y,
         }
     }
 
-    fn placement_origin(&self) -> (f32, u32) {
+    fn placement_origin(&self) -> (f64, u32) {
         let Some(GlyphStorage::Remainder(view)) = self.placements.as_deref() else {
             return (0.0, 0);
         };
@@ -881,7 +883,7 @@ impl GlyphBuffer {
 
     fn remainder(&self, range: std::ops::Range<usize>) -> Self {
         assert!(!range.is_empty());
-        let delta_x: f32 = self[..range.start].iter().map(|glyph| glyph.advance).sum();
+        let delta_x: f64 = self[..range.start].iter().map(|glyph| f64::from(glyph.advance)).sum();
         Self {
             glyphs: self.glyphs.subrange(range.clone(), 0.0),
             simple_advance: 0.0,

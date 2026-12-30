@@ -4359,6 +4359,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         // NB: A text content element's box is its bounding box: The box getBBox() and getBoundingClientRect() report.
         let is_text_content_box = matches!(kind, NodeKind::SVGTextBox | NodeKind::SVGTextPathBox);
         let path_bounding_box = FloatRect::from_array(path.bounding_box());
+        let tight_path_bounding_box = FloatRect::from_array(path.tight_bounding_box());
         let mut bounding_box = float_rect_to_css_pixels(path_bounding_box);
         // AD-HOC: The spec's fill-shape for text is just its glyph cells. We follow what other engines do: Cover the
         //         glyph outlines, so a glyph that overflows its cell (an italic's overhang, e.g.) stays within the box.
@@ -4389,7 +4390,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let object_bounding_box = if is_text_content_box {
             bounding_box.to_float_rect()
         } else {
-            path_bounding_box
+            tight_path_bounding_box
         };
         self.set_content_rect(graphics_box, bounding_box, object_bounding_box)
     }
