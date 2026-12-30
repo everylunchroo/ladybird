@@ -57,6 +57,12 @@ public:
     void on_key_frame_requested(u64 sender_id);
     void on_encoded_video_frame_received(u64 receiver_id, u32 ssrc, ReadonlySpan<u32> csrcs, u32 rtp_timestamp, u8 payload_type, StringView codec, bool is_key_frame, ReadonlyBytes payload);
 
+    struct DecodedVideoFrameCounts {
+        u32 frames { 0 };
+        u32 key_frames { 0 };
+    };
+    DecodedVideoFrameCounts delivered_video_frame_counts(u32 ssrc) const;
+
 private:
     PeerConnectionMedia(DOM::EventTarget& relevant_global_object, u64 pc_id);
 
@@ -81,6 +87,12 @@ private:
         Optional<MonotonicTime> last_key_frame_request_time;
     };
     HashMap<u64, ReceivedVideo> m_received_video;
+    struct DeliveredVideoFrames {
+        u64 receiver_id { 0 };
+        u32 frames { 0 };
+        u32 key_frames { 0 };
+    };
+    HashMap<u32, DeliveredVideoFrames> m_delivered_video_frames;
     HashTable<u64> m_receivers_with_undeliverable_video;
     // The transform whose written frames go to each receiver ID. A receiver can be given another source under another
     // ID while its transform keeps going, and the transform's frames then go to that one.

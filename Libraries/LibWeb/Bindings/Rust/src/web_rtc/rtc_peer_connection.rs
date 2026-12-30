@@ -1442,7 +1442,7 @@ impl RTCPeerConnection {
         }
         if self.is_closed() || agent::existing_helper().is_none() {
             let promise = StoredPromise::create(vm, self.realm);
-            let resolved = resolve_promise_with_stats_report(vm, promise, b"{}");
+            let resolved = resolve_promise_with_stats_report(vm, promise, b"{}", |_| (0, 0));
             assert!(resolved, "an empty report is valid");
             return Ok(promise.load_as_operation_result(cx));
         }

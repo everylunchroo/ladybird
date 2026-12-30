@@ -64,7 +64,12 @@ impl Maplike for RTCStatsReport {
 /// Resolves the promise with the wrapper, in the realm of the promise, of a new RTCStatsReport of the statistics that
 /// the WebRTC helper reported, as the UTF-8 JSON text of an object whose properties are the statistics. Returns false,
 /// and leaves the promise alone, where the text is not such an object.
-pub(super) fn resolve_promise_with_stats_report(vm: &Vm, promise: StoredPromise, reports: &[u8]) -> bool {
+pub(super) fn resolve_promise_with_stats_report(
+    vm: &Vm,
+    promise: StoredPromise,
+    reports: &[u8],
+    decoded_video_frame_counts: impl Fn(u32) -> (u32, u32),
+) -> bool {
     let Ok(reports) = core::str::from_utf8(reports) else {
         return false;
     };
@@ -78,10 +83,47 @@ pub(super) fn resolve_promise_with_stats_report(vm: &Vm, promise: StoredPromise,
     let object = parsed.as_object();
     let keys = object.enumerable_own_property_names(vm, PropertyKind::Key).must();
     let entries = MarkedVec::with_capacity(vm, keys.values().len());
+    let key_type = PropertyKey::from_utf8("type");
+    let key_kind = PropertyKey::from_utf8("kind");
+    let key_ssrc = PropertyKey::from_utf8("ssrc");
+    let key_frames_decoded = PropertyKey::from_utf8("framesDecoded");
+    let key_key_frames_decoded = PropertyKey::from_utf8("keyFramesDecoded");
     for key in keys.values().iter().copied() {
         let name = key.to_utf16_string(vm).must();
         let entry = object.get(vm, &PropertyKey::from_value(vm, key).must()).must();
         if entry.is_object() {
+            // https://w3c.github.io/webrtc-stats/#dom-rtcinboundrtpstreamstats-framesdecoded
+            // The backend doesn't decode video, so we count frames delivered to the receiver's track as decoded.
+            let entry_object = entry.as_object();
+            let entry_type = entry_object.get(vm, &key_type).must();
+            let entry_kind = entry_object.get(vm, &key_kind).must();
+            let entry_ssrc = entry_object.get(vm, &key_ssrc).must();
+            if entry_type.is_string()
+                && entry_kind.is_string()
+                && entry_ssrc.is_finite_number()
+                && entry_type.to_utf16_string(vm).must().to_utf8_lossy() == "inbound-rtp"
+                && entry_kind.to_utf16_string(vm).must().to_utf8_lossy() == "video"
+            {
+                let ssrc_f64 = entry_ssrc.as_f64();
+                if ssrc_f64 >= 0.0 && ssrc_f64 <= f64::from(u32::MAX) && ssrc_f64.trunc() == ssrc_f64 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "checked to be an exact integer within 0..=u32::MAX"
+                    )]
+                    let (frames, key_frames) = decoded_video_frame_counts(ssrc_f64 as u32);
+                    entry_object
+                        .create_data_property_or_throw(vm, &key_frames_decoded, Value::from_f64(f64::from(frames)))
+                        .must();
+                    entry_object
+                        .create_data_property_or_throw(
+                            vm,
+                            &key_key_frames_decoded,
+                            Value::from_f64(f64::from(key_frames)),
+                        )
+                        .must();
+                }
+            }
             entries.push((name, entry));
         }
     }

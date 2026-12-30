@@ -47,6 +47,12 @@ unsafe extern "C" {
         is_key_frame: bool,
         payload: ak::Span<'_, u8>,
     );
+    fn web_rtc_peer_connection_media_decoded_video_frame_counts(
+        media: *const c_void,
+        ssrc: u32,
+        frames_out: *mut u32,
+        key_frames_out: *mut u32,
+    );
 }
 
 /// A WebRTC::PeerConnectionMedia, which this keeps alive.
@@ -139,5 +145,20 @@ impl CppPeerConnectionMedia {
                 ak::Span::new(&message.payload),
             );
         }
+    }
+
+    pub(super) fn decoded_video_frame_counts(&self, ssrc: u32) -> (u32, u32) {
+        let mut frames = 0u32;
+        let mut key_frames = 0u32;
+        // SAFETY: The cell is live and the out pointers are valid stack locals.
+        unsafe {
+            web_rtc_peer_connection_media_decoded_video_frame_counts(
+                self.0.as_ptr(),
+                ssrc,
+                &raw mut frames,
+                &raw mut key_frames,
+            );
+        }
+        (frames, key_frames)
     }
 }

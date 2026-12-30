@@ -140,7 +140,9 @@ impl RTCPeerConnection {
         with_temporary_execution_context(self.realm(), || match answer {
             Err(exception) => promise.reject_with_exception(vm, exception),
             Ok(answer) => {
-                if !resolve_promise_with_stats_report(vm, promise, answer.reports.as_bytes()) {
+                if !resolve_promise_with_stats_report(vm, promise, answer.reports.as_bytes(), |ssrc| {
+                    self.media().decoded_video_frame_counts(ssrc)
+                }) {
                     promise
                         .reject_with_exception(vm, Exception::dom("OperationError", "Invalid RTC statistics report"));
                 }
