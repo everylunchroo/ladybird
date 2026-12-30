@@ -75,6 +75,7 @@ public:
     virtual ~WebContentPage() override;
 
     WebContentClient& client() const;
+    bool has_client() const { return !m_client.is_null(); }
     Web::PageId id() const { return m_id; }
     WebContentClient* routed_connection() const { return m_is_open ? m_client.ptr() : nullptr; }
     virtual WebContentServerProxy* routed_proxy() const override;

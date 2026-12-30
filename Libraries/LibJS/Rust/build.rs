@@ -113,16 +113,22 @@ fn main() {
     println!("cargo:rerun-if-changed=generate");
     println!("cargo:rerun-if-changed=src/layout");
     println!("cargo:rerun-if-changed=src/gc/class_id.rs");
-    println!("cargo:rerun-if-changed={}", interpreter_source.display());
-    println!("cargo:rerun-if-changed={}", layout_fixture.display());
+    ladybird_build_support::rerun_if_changed(&interpreter_source);
+    ladybird_build_support::rerun_if_changed(&layout_fixture);
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
 
     let target = target();
     let address_sanitizer = env::var_os("CARGO_FEATURE_ADDRESS_SANITIZER").is_some();
     let configuration = layout_table::LayoutConfiguration {
         heap_region_offset_mask: HEAP_REGION_SIZE - 1,
-        // Instrumented frames need more room before the stack is considered exhausted.
-        vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },
+        // Instrumented frames and Windows COFF stack frames need more room before the stack is considered exhausted.
+        vm_stack_space_limit: if address_sanitizer {
+            96 * KIB
+        } else if matches!(target.object_format, flapc::ObjectFormat::Coff) {
+            64 * KIB
+        } else {
+            32 * KIB
+        },
     };
     println!(
         "cargo:rustc-env=LIBJS_RUNTIME_HEAP_REGION_OFFSET_MASK={}",

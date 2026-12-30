@@ -177,6 +177,7 @@ public:
     LexicalPath free_destination(ByteString const& directory, StringView name) const;
 
     void adopt_download_store(Badge<Application>, DownloadStore&);
+    void detach_download_store(Badge<Application>);
 
     void add_observer(Badge<FileDownloaderObserver>, FileDownloaderObserver&);
     void remove_observer(Badge<FileDownloaderObserver>, FileDownloaderObserver&);

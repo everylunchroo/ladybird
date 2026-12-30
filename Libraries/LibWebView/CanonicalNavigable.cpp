@@ -8,6 +8,7 @@
 #include <LibWebView/RequestServerManager.h>
 
 #include <AK/AnyOf.h>
+#include <AK/HashTable.h>
 #include <AK/Random.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/StatsLog.h>
@@ -949,29 +950,33 @@ bool CanonicalNavigable::is_familiar_with(CanonicalNavigable const& other) const
 {
     // A browsing context A is familiar with a second browsing context B if the following algorithm returns true:
     auto const& A = *this;
-    auto const& B = other;
+    HashTable<CanonicalNavigable const*> visited;
+    for (auto const* B = &other; B;) {
+        if (visited.set(B) != HashSetResult::InsertedNewEntry)
+            return false;
 
-    // 1. If A's active document's origin is same origin with B's active document's origin, then return true.
-    if (A.active_document().origin().is_same_origin(B.active_document().origin()))
-        return true;
+        // 1. If A's active document's origin is same origin with B's active document's origin, then return true.
+        if (A.active_document().origin().is_same_origin(B->active_document().origin()))
+            return true;
 
-    // 2. If A's top-level browsing context is B, then return true.
-    if (&A.top_level_traversable() == &B)
-        return true;
+        // 2. If A's top-level browsing context is B, then return true.
+        if (&A.top_level_traversable() == B)
+            return true;
 
-    // 3. If B is an auxiliary browsing context and A is familiar with B's opener browsing context, then return true.
-    if (B.active_browsing_context().is_auxiliary()) {
-        if (auto opener = B.active_browsing_context().opener_browsing_context()) {
-            if (auto const* opener_navigable = CanonicalTraversable::navigable_with_active_browsing_context(*opener); opener_navigable && A.is_familiar_with(*opener_navigable))
+        // 4. If there exists an ancestor browsing context of B whose active document has the same origin as the active document of A, then return true.
+        // NOTE: This includes the case where A is an ancestor browsing context of B.
+        for (auto const* ancestor = B->parent(); ancestor; ancestor = ancestor->parent()) {
+            if (ancestor->active_document().origin().is_same_origin(A.active_document().origin()))
                 return true;
         }
-    }
 
-    // 4. If there exists an ancestor browsing context of B whose active document has the same origin as the active document of A, then return true.
-    // NOTE: This includes the case where A is an ancestor browsing context of B.
-    for (auto const* ancestor = B.parent(); ancestor; ancestor = ancestor->parent()) {
-        if (ancestor->active_document().origin().is_same_origin(A.active_document().origin()))
-            return true;
+        // 3. If B is an auxiliary browsing context and A is familiar with B's opener browsing context, then return true.
+        if (!B->active_browsing_context().is_auxiliary())
+            return false;
+        auto opener = B->active_browsing_context().opener_browsing_context();
+        if (!opener)
+            return false;
+        B = CanonicalTraversable::navigable_with_active_browsing_context(*opener);
     }
 
     // 5. Return false.
@@ -1183,7 +1188,7 @@ RefPtr<WebContentClient> CanonicalNavigable::preferred_process_for(CanonicalDocu
     auto const& key = document.isolation_key();
     if (key.has_value() && key->owner.has<IsolationKey::Extension>()) {
         // NB: A top-level navigable has no reporting page, but the view that displays it is as private as its tab.
-        if (auto reporting_page = this->reporting_page())
+        if (auto reporting_page = this->reporting_page(); reporting_page && reporting_page->has_client())
             return WebContentClient::process_hosting_extension(*key, reporting_page->client().is_private());
         if (auto view = top_level_traversable().view(); view.has_value())
             return WebContentClient::process_hosting_extension(*key, view->is_private());
@@ -1199,7 +1204,7 @@ RefPtr<WebContentClient> CanonicalNavigable::preferred_process_for(CanonicalDocu
     if (parent())
         return nullptr;
     auto page = top_level_traversable().page_hosting(*this);
-    if (!page)
+    if (!page || !page->has_client())
         return nullptr;
     auto& process = page->client();
 
@@ -1272,17 +1277,25 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
 
     // The host takes the navigable's node over once the document it is to display is activated; until then, the page
     // hosting the displayed document keeps it.
-    if (host && host == &reporting_page()->client()) {
+    auto reporting_page = this->reporting_page();
+    if (host && reporting_page && reporting_page->has_client() && host == &reporting_page->client()) {
         // The page holding the container populates the document in a provisional navigable while another page hosts
         // the displayed document.
         if (has_remote_host())
-            host->async_begin_hosting_navigable(reporting_page()->id(), id(), current_entry_descriptor(), traversable.system_visibility_state());
-        return *reporting_page();
+            host->async_begin_hosting_navigable(reporting_page->id(), id(), current_entry_descriptor(), traversable.system_visibility_state());
+        return *reporting_page;
     }
-    if (host && has_remote_host() && host == &remote_host().client())
+    if (host && has_remote_host() && remote_host().has_client() && host == &remote_host().client())
         return remote_host();
 
-    auto page = TRY(traversable.obtain_page_for_navigable(*this, move(host), current_entry_descriptor(), reporting_page()->client().is_private()));
+    Optional<IsPrivate> is_private;
+    if (reporting_page && reporting_page->has_client())
+        is_private = reporting_page->client().is_private();
+    else if (auto view = traversable.view(); view.has_value())
+        is_private = view->is_private();
+    if (!is_private.has_value())
+        return Error::from_string_literal("The page hosting the navigable has closed");
+    auto page = TRY(traversable.obtain_page_for_navigable(*this, move(host), current_entry_descriptor(), *is_private));
     if (auto view = traversable.view(); view.has_value())
         view->prepare_page_for_navigable(page);
     return page;
@@ -1310,12 +1323,12 @@ ErrorOr<CanonicalNavigable::PlacedDocument> CanonicalNavigable::place_document(C
         initialized.document->determine_isolation_key(to_place.creator);
         return initialized;
     };
-    auto initialized = create_document(active_host && active_host->is_open() && !window_is_taken ? ReuseInitialWindow::Yes : ReuseInitialWindow::No);
+    auto initialized = create_document(active_host && active_host->is_open() && active_host->has_client() && !window_is_taken ? ReuseInitialWindow::Yes : ReuseInitialWindow::No);
 
     // A new process cannot reuse the displayed window, even if the documents' origins permit it.
     if (initialized.initialization.window.has<Web::HTML::ReusedWindow>()) {
         auto process = process_to_host(*initialized.document);
-        if (process.is_error() || process.value() != &active_host->client())
+        if (process.is_error() || !active_host || !active_host->has_client() || process.value() != &active_host->client())
             initialized = create_document(ReuseInitialWindow::No);
     }
 
@@ -1338,7 +1351,7 @@ ErrorOr<CanonicalNavigable::PlacedDocument> CanonicalNavigable::place_document(C
     // A provisional host snapshots its container before population. Refresh it before giving that host a viewport.
     if (m_container.has_value())
         host->async_update_local_root_container_state(id(), m_container->replicated_state());
-    if (auto* bidi = WebDriverBiDi::the())
+    if (auto* bidi = WebDriverBiDi::the(); bidi && host->has_client())
         bidi->push_session_state_for_client(host->client());
     send_viewport_to_host();
     return PlacedDocument { move(host), move(document), move(initialized.initialization) };
@@ -1393,7 +1406,7 @@ void CanonicalNavigable::populate_document_for_javascript_url(CanonicalNavigatio
     if (auto key = IsolationKey::for_document(*document, {}); key.has_value() && key->is_privileged() && key != IsolationKey::for_document(active_document(), {}))
         return;
     auto host = active_document().host();
-    if (!host || !host->client().can_reuse_for(*document))
+    if (!host || !host->has_client() || !host->client().can_reuse_for(*document))
         return;
     navigation.history_entry = move(history_entry);
     populate_document(navigation.history_entry->document_state, move(document));
@@ -1655,7 +1668,7 @@ void CanonicalNavigable::did_set_opener_browsing_context(Optional<Web::HTML::Cro
     auto& traversable = top_level_traversable();
     Vector<NonnullRefPtr<WebContentClient>> clients;
     traversable.for_each_hosting_page([&](WebContentPage& page) {
-        if (!any_of(clients, [&](auto const& client) { return client.ptr() == &page.client(); }))
+        if (page.has_client() && !any_of(clients, [&](auto const& client) { return client.ptr() == &page.client(); }))
             clients.append(page.client());
     });
 
@@ -1934,7 +1947,7 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
         PictureInPictureManager::the().active_documents_did_change();
         // Whether a process may capture audio depends on the documents it hosts.
         for (auto const& page : { previous_host, document->host() }) {
-            if (page && page->is_open())
+            if (page && page->is_open() && page->has_client())
                 page->client().update_capture_permissions();
         }
     }
@@ -2161,7 +2174,7 @@ void CanonicalNavigable::retain_blob_url_token(URL::BlobURLEntry::Token token)
 void CanonicalNavigable::cancel_navigation_for_client(WebContentClient& client)
 {
     auto is_page_of_client = [&](RefPtr<WebContentPage> const& page) {
-        return page && &page->client() == &client;
+        return page && page->has_client() && &page->client() == &client;
     };
     Vector<NonnullRefPtr<CanonicalNavigation>> canceled_navigations;
     for (auto const& navigation : m_navigations) {

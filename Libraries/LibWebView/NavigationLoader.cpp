@@ -552,7 +552,7 @@ void NavigationLoader::did_decide_response_handling(Web::HTML::NavigationRespons
             // 5.5.5.1. Handle as a download navigationParams's response with navigable and navigationId.
             // NB: Loading a document of an unknown type also hands its response off as a download.
             auto& population_page = *m_population_page;
-            if (population_page.is_open())
+            if (population_page.is_open() && population_page.has_client())
                 population_page.handle_navigation_response_as_a_download(*this);
             release_response_body();
             m_result->navigation_params.get<NavigationParams>().response_body = Empty {};
@@ -672,11 +672,15 @@ RefPtr<CanonicalDocument> NavigationLoader::take_populated_document()
 
 void NavigationLoader::hand_response_body_to_document_host()
 {
+    if (!m_page_to_populate || !m_page_to_populate->is_open() || !m_page_to_populate->has_client()) {
+        complete_population(nullptr);
+        return;
+    }
     // Wait for the destination RequestServer to acknowledge the import before the page adopts it.
     move_response_body_to(m_page_to_populate->client().request_server_site_bindings(), [weak_this = make_weak_ptr()](bool succeeded) {
         if (!weak_this || !weak_this->m_population_completion_steps)
             return;
-        if (!succeeded || !weak_this->navigation_response_is_current() || !weak_this->m_page_to_populate->is_open()) {
+        if (!succeeded || !weak_this->navigation_response_is_current() || !weak_this->m_page_to_populate->is_open() || !weak_this->m_page_to_populate->has_client()) {
             weak_this->complete_population(nullptr);
             return;
         }

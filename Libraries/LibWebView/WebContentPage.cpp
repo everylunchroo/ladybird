@@ -746,7 +746,7 @@ Optional<WebContentPage::PresentedBackingStores> WebContentPage::take_presented_
 void WebContentPage::release_presented_bitmap(i32 bitmap_id)
 {
     auto context_id = Web::compositor_context_id_for_page(m_id);
-    if (!m_is_open || client().page_id_for_compositor_context_id(context_id) != m_id)
+    if (!m_is_open || !has_client() || client().page_id_for_compositor_context_id(context_id) != m_id)
         return;
 
     Application::the().notify_compositor_presented_bitmap_ready_to_paint(context_id, bitmap_id);
@@ -759,7 +759,7 @@ void WebContentPage::close(WebContentProcessLost process_lost)
     // NB: A page whose process is gone, or that is discarded, cannot tell that its lock ended.
     if (auto* view = view_if_exists())
         view->release_pointer_lock({}, *this, false);
-    if (m_traversable) {
+    if (m_traversable && Application::is_initialized()) {
         if (auto view = m_traversable->view(); view.has_value())
             Application::the().media_session_coordinator().remove({ view->view_id(), m_id, view->is_private() == IsPrivate::Yes });
     }
@@ -4539,7 +4539,7 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
     //       4. Optionally, the user agent may set uaAllowsDownloading to false, if it believes doing so would safeguard
     //          the user from a potentially hostile download.
     //       5. If sourceAllowsDownloading, targetAllowsDownloading, and uaAllowsDownloading are true, then:
-    if (!source_allows_downloading || !target_allows_downloading || !client().session().may_start_download()) {
+    if (!source_allows_downloading || !target_allows_downloading || !has_client() || !client().session().may_start_download()) {
         report_download_finished(0, nullptr, "Navigation download was rejected"sv);
         return;
     }

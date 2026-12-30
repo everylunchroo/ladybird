@@ -2290,11 +2290,15 @@ fn load_element(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> MediaEx
     }
 
     // 8. Set the playbackRate attribute to the value of the defaultPlaybackRate attribute.
+    // AD-HOC: Clamp an out-of-range defaultPlaybackRate into the supported playbackRate range rather than aborting
+    //         load() or src/srcObject updates with NotSupportedError (matching Chromium and Firefox).
     let default_playback_rate = media_core(&element).default_playback_rate.get();
-    let exception = set_playback_rate(main_thread, element, default_playback_rate);
-    if exception != MediaException::None {
-        return exception;
-    }
+    let clamped_playback_rate = if default_playback_rate.is_finite() {
+        default_playback_rate.clamp(0.0, 64.0)
+    } else {
+        1.0
+    };
+    let _ = set_playback_rate(main_thread, element, clamped_playback_rate);
 
     // 9. Set the error attribute to null and the can autoplay flag to true.
     let core = media_core(&element);

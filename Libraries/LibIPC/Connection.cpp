@@ -119,7 +119,7 @@ ErrorOr<void> ConnectionBase::post_message(MessageBuffer& buffer)
 {
     // NOTE: If this connection is being shut down, but has not yet been destroyed,
     //       the socket will be closed. Don't try to send more messages.
-    if (!m_transport->is_open())
+    if (m_died || !m_transport->is_open())
         return Error::from_string_literal("Trying to post_message during IPC shutdown");
 
     TRY(buffer.transfer_message(*m_transport));
@@ -134,7 +134,8 @@ void ConnectionBase::send_request(MessageBuffer& request, i32 response_message_i
     request.set_request_id(request_id);
     auto endpoint_magic = request.header()->endpoint_magic;
     if (auto result = post_message(request); result.is_error()) {
-        Core::deferred_invoke([on_reply = move(on_reply)] { on_reply.deliver(ReplyError::PeerDisconnected); });
+        if (Core::EventLoop::is_running())
+            Core::deferred_invoke([on_reply = move(on_reply)] { on_reply.deliver(ReplyError::PeerDisconnected); });
         return;
     }
 
@@ -173,6 +174,8 @@ Function<void(ReplyOr<NonnullOwnPtr<Message>>)> ConnectionBase::cancel_request(u
 void ConnectionBase::time_out_request(u64 request_id)
 {
     // NB: The callback can end the connection, and with it the timer that calls this.
+    if (!Core::EventLoop::is_running())
+        return;
     Core::deferred_invoke([on_reply = cancel_request(request_id)] { on_reply(ReplyError::TimedOut); });
 }
 
@@ -257,7 +260,7 @@ void ConnectionBase::did_find_transport_closed_during_sync_request()
     }
     // NB: The caller of the request that failed may still use the connection, which dying could let go of. The event
     // loop keeps it alive until then.
-    if (!m_died)
+    if (!m_died && Core::EventLoop::is_running())
         deferred_invoke([this] { did_lose_peer_during_sync_request(); });
 }
 
@@ -496,16 +499,20 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer(WaitsForRespons
     }
 
     // NB: A wait for a response schedules this itself, for what is left once it took the response.
-    if (!m_unprocessed_messages.is_empty() && (waits_for_response == WaitsForResponse::No || schedule_shutdown == Transport::ShouldShutdown::Yes)) {
+    if (!m_unprocessed_messages.is_empty() && Core::EventLoop::is_running() && (waits_for_response == WaitsForResponse::No || schedule_shutdown == Transport::ShouldShutdown::Yes)) {
         deferred_invoke([this] {
             handle_messages();
         });
     }
 
     if (schedule_shutdown == Transport::ShouldShutdown::Yes) {
-        deferred_invoke([this] {
+        if (Core::EventLoop::is_running()) {
+            deferred_invoke([this] {
+                shutdown();
+            });
+        } else {
             shutdown();
-        });
+        }
         return PeerEOF::Yes;
     }
 
@@ -550,7 +557,7 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Mes
             canceller->set_transport_waited_on(nullptr);
     };
     ScopeGuard handle_other_messages_later = [&] {
-        if (!m_unprocessed_messages.is_empty()) {
+        if (!m_unprocessed_messages.is_empty() && Core::EventLoop::is_running()) {
             deferred_invoke([this] {
                 handle_messages();
             });

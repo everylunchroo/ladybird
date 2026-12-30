@@ -827,47 +827,50 @@ impl NavigableRef {
     pub fn is_familiar_with(self, other: NavigableRef) -> bool {
         // A browsing context A is familiar with a second browsing context B if the following algorithm returns true:
         let a = self;
-        let b = other;
         let a_origin = a
             .active_document_origin()
             .expect("the navigable has an active document");
 
-        // 1. If A's active document's origin is same origin with B's active document's origin, then return true.
-        if b.active_document_origin()
-            .is_some_and(|b_origin| a_origin.is_same_origin(&b_origin))
-        {
-            return true;
-        }
+        let mut visited = std::collections::HashSet::new();
+        let mut current = Some(other);
+        while let Some(b) = current {
+            if !visited.insert(b.0.addr().get()) {
+                return false;
+            }
 
-        // 2. If A's top-level browsing context is B, then return true.
-        if a.top_level_traversable() == b {
-            return true;
-        }
+            // 1. If A's active document's origin is same origin with B's active document's origin, then return true.
+            if b.active_document_origin()
+                .is_some_and(|b_origin| a_origin.is_same_origin(&b_origin))
+            {
+                return true;
+            }
 
-        // 3. If B is an auxiliary browsing context and A is familiar with B's opener browsing context, then return true.
-        if b.active_browsing_context_is_auxiliary()
-            && b.active_browsing_context_opener_navigable()
-                .is_some_and(|opener_navigable| a.is_familiar_with(opener_navigable))
-        {
-            return true;
-        }
+            // 2. If A's top-level browsing context is B, then return true.
+            if a.top_level_traversable() == b {
+                return true;
+            }
 
-        // 4. If there exists an ancestor browsing context of B whose active document has the same origin as the active
-        //    document of A, then return true.
-        // NOTE: This includes the case where A is an ancestor browsing context of B.
+            // 4. If there exists an ancestor browsing context of B whose active document has the same origin as the active
+            //    document of A, then return true.
+            // NOTE: This includes the case where A is an ancestor browsing context of B.
+            // If B's active document is not fully active then it cannot have ancestor browsing context
+            if b.active_document_is_fully_active()
+                && b.inclusive_ancestors().skip(1).any(|ancestor| {
+                    ancestor
+                        .active_document_origin()
+                        .expect("the parent of a navigable has an active document")
+                        .is_same_origin(&a_origin)
+                })
+            {
+                return true;
+            }
 
-        // If B's active document is not fully active then it cannot have ancestor browsing context
-        if !b.active_document_is_fully_active() {
-            return false;
-        }
-
-        if b.inclusive_ancestors().skip(1).any(|ancestor| {
-            ancestor
-                .active_document_origin()
-                .expect("the parent of a navigable has an active document")
-                .is_same_origin(&a_origin)
-        }) {
-            return true;
+            // 3. If B is an auxiliary browsing context and A is familiar with B's opener browsing context, then return true.
+            current = if b.active_browsing_context_is_auxiliary() {
+                b.active_browsing_context_opener_navigable()
+            } else {
+                None
+            };
         }
 
         // 5. Return false.

@@ -19,6 +19,23 @@ fn source_root() -> &'static Path {
         .expect("the crate is two directories under the source root")
 }
 
+/// Strips the Windows verbatim path prefix (`\\?\` or `\\?\UNC\`) so emitted Cargo depfile paths do not fail Ninja's `FindFirstFileExA`.
+pub fn strip_verbatim_prefix(path: &Path) -> String {
+    let displayed = path.display().to_string();
+    if let Some(unc) = displayed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = displayed.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        displayed
+    }
+}
+
+/// Emits `cargo:rerun-if-changed=` for `path`, stripping any Windows verbatim prefix.
+pub fn rerun_if_changed(path: &Path) {
+    println!("cargo:rerun-if-changed={}", strip_verbatim_prefix(path));
+}
+
 /// The minimum macOS version rustc builds the crate's own code for, which C++ or assembly built into it has to match.
 pub fn macos_deployment_target() -> Option<String> {
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
@@ -84,7 +101,7 @@ pub fn find_in_vcpkg_dependencies(paths: &[&str]) -> Option<PathBuf> {
 
 /// Places `library` and the files it loads at runtime where binaries that cargo runs find them.
 pub fn place_library_for_tests(library: &Path) -> (&'static str, String) {
-    println!("cargo::rerun-if-changed={}", library.display());
+    println!("cargo::rerun-if-changed={}", strip_verbatim_prefix(library));
 
     let windows = env::var("CARGO_CFG_WINDOWS").is_ok();
     let file_name = library
@@ -117,7 +134,7 @@ pub fn place_library_for_tests(library: &Path) -> (&'static str, String) {
                 continue;
             };
             if entry_name.starts_with(&format!("{stem}.")) || (windows && entry_name.starts_with(&format!("{stem}-"))) {
-                println!("cargo::rerun-if-changed={}", entry.path().display());
+                println!("cargo::rerun-if-changed={}", strip_verbatim_prefix(&entry.path()));
                 place(&entry.path(), &out_dir.join(entry_name));
             }
         }
@@ -313,18 +330,15 @@ pub fn generate_ipc_rust_modules(
     definitions: impl IntoIterator<Item = (PathBuf, PathBuf)>,
 ) -> Result<(), Box<dyn Error>> {
     let generator = source_root().join("Meta/Generators/generate_ipc_definitions.py");
-    println!("cargo:rerun-if-changed={}", generator.display());
+    rerun_if_changed(&generator);
     // NB: The generator imports these from Meta/Utils.
     for module in ["lexer.py", "utils.py"] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            source_root().join("Meta/Utils").join(module).display()
-        );
+        rerun_if_changed(&source_root().join("Meta/Utils").join(module));
     }
 
     let python = python_executable();
     for (definition, module) in definitions {
-        println!("cargo:rerun-if-changed={}", definition.display());
+        rerun_if_changed(&definition);
         let status = Command::new(&python)
             .arg(&generator)
             .arg("--input")
@@ -398,7 +412,7 @@ fn reject_cell_handles_in_signatures(header: &Path) {
 
 /// Reruns the build script when `path`, or any file or directory below it, changes.
 pub fn rerun_if_changed_recursively(path: &Path) {
-    println!("cargo:rerun-if-changed={}", path.display());
+    rerun_if_changed(path);
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
@@ -498,4 +512,19 @@ fn write_ffi_header(
     reject_optional_in_extern_c_signatures(header);
     reject_cell_handles_in_signatures(header);
     Some(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\D:\ladybird\foo.rs")), r"D:\ladybird\foo.rs");
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\foo.rs")),
+            r"\\server\share\foo.rs"
+        );
+        assert_eq!(strip_verbatim_prefix(Path::new(r"D:\ladybird\foo.rs")), r"D:\ladybird\foo.rs");
+    }
 }

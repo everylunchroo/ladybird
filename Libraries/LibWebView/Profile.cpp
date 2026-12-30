@@ -9,6 +9,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/Random.h>
 #include <LibCore/Directory.h>
+#include <LibCore/System.h>
 #include <LibCrypto/Hash/Hash.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibWebView/Profile.h>
@@ -67,7 +68,15 @@ void Profile::remove_temporary_root()
     if (!m_temporary_root.has_value())
         return;
     if (FileSystem::exists(*m_temporary_root)) {
-        if (auto result = FileSystem::remove(*m_temporary_root, FileSystem::RecursionMode::Allowed); result.is_error())
+        auto result = FileSystem::remove(*m_temporary_root, FileSystem::RecursionMode::Allowed);
+#if defined(AK_OS_WINDOWS)
+        // Exiting helper processes may briefly hold open handles inside the temporary profile directory on Windows.
+        for (int attempt = 0; result.is_error() && attempt < 10 && FileSystem::exists(*m_temporary_root); ++attempt) {
+            (void)Core::System::sleep_ms(25);
+            result = FileSystem::remove(*m_temporary_root, FileSystem::RecursionMode::Allowed);
+        }
+#endif
+        if (result.is_error())
             warnln("Unable to remove temporary Ladybird profile '{}': {}", *m_temporary_root, result.error());
     }
     m_temporary_root.clear();

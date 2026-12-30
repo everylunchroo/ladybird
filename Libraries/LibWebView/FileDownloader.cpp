@@ -533,6 +533,11 @@ bool FileDownloader::remove_inactive_downloads_created_since(UnixDateTime since,
     return FFI::webview_downloads_remove_inactive_created_since(m_rust, since.nanoseconds_since_epoch(), downloads);
 }
 
+void FileDownloader::detach_download_store(Badge<Application>)
+{
+    m_download_store = nullptr;
+}
+
 void FileDownloader::adopt_download_store(Badge<Application>, DownloadStore& download_store)
 {
     m_download_store = &download_store;

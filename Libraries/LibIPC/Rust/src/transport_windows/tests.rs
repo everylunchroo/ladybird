@@ -53,7 +53,7 @@ impl RawPeer {
             let read = read_available(handle, &mut buffer[..length], &self.slot, Duration::from_secs(5)).unwrap();
             unparsed.extend_from_slice(&buffer[..read]);
             let mut frames = Vec::new();
-            let parsed = parse_frames(&unparsed, &mut frames).unwrap();
+            let parsed = parse_frames(&unparsed, &mut frames, false).unwrap();
             unparsed.drain(..parsed);
             for frame in frames {
                 let ParsedPayload::Inline(bytes) = frame.payload else {
@@ -124,7 +124,8 @@ fn payload_of_size(size: usize) -> Vec<u8> {
 #[test]
 fn inline_frames_refuse_payloads_above_the_inline_limit() {
     let frames = frame_header(MAX_INLINE_PAYLOAD_SIZE + 1, 0, INLINE_PAYLOAD).to_vec();
-    assert!(parse_frames(&frames, &mut Vec::new()).is_err());
+    assert!(parse_frames(&frames, &mut Vec::new(), false).is_err());
+    assert!(parse_frames(&frames, &mut Vec::new(), true).is_ok());
 }
 
 #[test]
@@ -132,29 +133,29 @@ fn shared_memory_frames_refuse_payloads_that_fit_a_frame() {
     for size in [0, 1, MAX_INLINE_PAYLOAD_SIZE] {
         let mut frames = frame_header(size, 1, SHARED_MEMORY_PAYLOAD).to_vec();
         frames.extend_from_slice(&7u64.to_ne_bytes());
-        assert!(parse_frames(&frames, &mut Vec::new()).is_err());
+        assert!(parse_frames(&frames, &mut Vec::new(), false).is_err());
     }
 }
 
 #[test]
 fn shared_memory_frames_need_a_section() {
     let frames = frame_header(MAX_INLINE_PAYLOAD_SIZE + 1, 0, SHARED_MEMORY_PAYLOAD).to_vec();
-    assert!(parse_frames(&frames, &mut Vec::new()).is_err());
+    assert!(parse_frames(&frames, &mut Vec::new(), false).is_err());
 }
 
 #[test]
 fn frames_of_an_unknown_payload_location_are_refused() {
     let frames = frame_header(1, 0, 7).to_vec();
-    assert!(parse_frames(&frames, &mut Vec::new()).is_err());
+    assert!(parse_frames(&frames, &mut Vec::new(), false).is_err());
 }
 
 #[test]
 fn an_incomplete_frame_is_left_for_later() {
     let whole = frame(&[1, 2, 3], 0, INLINE_PAYLOAD, None);
     let mut frames = Vec::new();
-    assert_eq!(parse_frames(&whole[..whole.len() - 1], &mut frames).unwrap(), 0);
+    assert_eq!(parse_frames(&whole[..whole.len() - 1], &mut frames, false).unwrap(), 0);
     assert!(frames.is_empty());
-    assert_eq!(parse_frames(&whole, &mut frames).unwrap(), whole.len());
+    assert_eq!(parse_frames(&whole, &mut frames, false).unwrap(), whole.len());
     assert_eq!(frames.len(), 1);
 }
 
@@ -575,6 +576,7 @@ fn socket_transports_carry_messages_both_ways() {
 #[test]
 fn socket_transports_carry_large_messages_without_blocking() {
     let _broker = broker();
+    let parked_before = handle_broker::parked_count();
     let (a, b) = socket_pair();
     let (a, b) = (Arc::new(a), Arc::new(b));
     let poster = Arc::clone(&a);
@@ -586,6 +588,7 @@ fn socket_transports_carry_large_messages_without_blocking() {
             .post_message(payload_of_size(2 * MAX_INLINE_PAYLOAD_SIZE), Vec::new())
             .unwrap();
     });
+    assert_eq!(handle_broker::parked_count(), parked_before);
     for _ in 0..8 {
         assert_eq!(b.receive().unwrap().bytes(), payload_of_size(900 * 1024));
     }

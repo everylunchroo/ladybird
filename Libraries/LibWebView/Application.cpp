@@ -435,7 +435,28 @@ Application::~Application()
         m_exiting_helpers.processes = m_process_manager->take_removed_processes();
 #endif
     }
+
+    // Close any remaining WebContent clients/pages while Application::the() is still valid.
+    auto remaining_clients = move(m_web_content_clients);
+    for (auto const& client : remaining_clients)
+        client->shutdown();
+    remaining_clients.clear();
+
     m_process_manager = nullptr;
+
+    // Close SQLite-backed stores before Profile::~Profile() removes a temporary profile directory on Windows,
+    // even if a deferred callback still retains a BrowsingSession reference.
+    m_file_downloader.detach_download_store({});
+    m_download_store = nullptr;
+    if (m_default_session) {
+        m_default_session->cookie_jar.clear();
+        m_default_session->hsts_store.clear();
+        m_default_session->storage_jar.clear();
+        m_default_session->indexed_db_store.clear();
+        m_default_session->service_worker_store.clear();
+        m_default_session->service_worker_cache_store.clear();
+        m_default_session->file_system_store.clear();
+    }
 
     s_the = nullptr;
 }
@@ -2201,6 +2222,9 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
 
 ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(BrowsingSession& session, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt, Optional<Web::HTML::CrossProcessId> initial_document_state_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
 {
+    if (m_event_loop && m_event_loop->was_exit_requested())
+        return Error::from_string_literal("Application is shutting down");
+
     auto cross_process_id_allocator = allocate_cross_process_id_allocator();
     auto root_navigable_id = navigable_to_adopt.has_value() ? *navigable_to_adopt : allocate_ui_process_cross_process_id();
     if (!initial_document_state_id.has_value())
@@ -3038,14 +3062,19 @@ void Application::launch_spare_web_content_process()
     if (!keeps_spare_web_content_process())
         return;
 
+    if (m_event_loop && m_event_loop->was_exit_requested())
+        return;
+
     if (m_spare_web_content_process || m_has_queued_task_to_launch_spare_web_content_process)
         return;
     m_has_queued_task_to_launch_spare_web_content_process = true;
 
     Core::deferred_invoke([this]() {
+        if (!Application::is_initialized())
+            return;
         m_has_queued_task_to_launch_spare_web_content_process = false;
-        // NB: The user may have turned spare processes off since the launch was queued.
-        if (!keeps_spare_web_content_process())
+        // NB: The user may have turned spare processes off or started shutting down since the launch was queued.
+        if (!keeps_spare_web_content_process() || (m_event_loop && m_event_loop->was_exit_requested()))
             return;
 
         auto web_content_client = create_web_content_client(default_session(), allocate_page_id());

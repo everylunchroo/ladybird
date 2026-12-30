@@ -41,6 +41,9 @@ const INLINE_PAYLOAD: u8 = 0;
 const SHARED_MEMORY_PAYLOAD: u8 = 1;
 pub const MAX_INLINE_PAYLOAD_SIZE: usize = 1024 * 1024;
 const MAX_UNPROCESSED_BUFFER_SIZE: usize = 128 * 1024 * 1024;
+// Socket transports connect peers (such as WebDriver and Ladybird) that do not share a handle broker,
+// so attachment-free messages larger than 1 MiB travel inline up to the unprocessed buffer budget.
+const MAX_SOCKET_INLINE_PAYLOAD_SIZE: usize = MAX_UNPROCESSED_BUFFER_SIZE - HEADER_SIZE;
 
 const READ_BUFFER_SIZE: usize = 64 * 1024;
 const MAX_READS_PER_TURN: usize = 4;
@@ -100,8 +103,13 @@ struct ParsedFrame {
     attachments: Option<(Token, usize)>,
 }
 
-fn parse_frames(bytes: &[u8], frames: &mut Vec<ParsedFrame>) -> Result<usize, &'static str> {
+fn parse_frames(bytes: &[u8], frames: &mut Vec<ParsedFrame>, allow_large_inline: bool) -> Result<usize, &'static str> {
     let mut index = 0;
+    let inline_limit = if allow_large_inline {
+        MAX_SOCKET_INLINE_PAYLOAD_SIZE
+    } else {
+        MAX_INLINE_PAYLOAD_SIZE
+    };
     while index + HEADER_SIZE <= bytes.len() {
         let payload_size = read_u32(bytes, index);
         let attachment_count = read_u32(bytes, index + 4);
@@ -110,7 +118,10 @@ fn parse_frames(bytes: &[u8], frames: &mut Vec<ParsedFrame>) -> Result<usize, &'
             SHARED_MEMORY_PAYLOAD => true,
             _ => return Err("payload location"),
         };
-        if payload_size > MAX_MESSAGE_PAYLOAD_SIZE || in_shared_memory != (payload_size > MAX_INLINE_PAYLOAD_SIZE) {
+        if payload_size > MAX_MESSAGE_PAYLOAD_SIZE
+            || (in_shared_memory && payload_size <= MAX_INLINE_PAYLOAD_SIZE)
+            || (!in_shared_memory && payload_size > inline_limit)
+        {
             return Err("message size");
         }
         let max_attachment_count = MAX_MESSAGE_ATTACHMENT_COUNT + usize::from(in_shared_memory);
@@ -247,6 +258,7 @@ struct ReceiveState {
     bytes_taken: u64,
     times_found_drained: u64,
     byte_limit: usize,
+    allow_large_inline: bool,
 }
 
 impl ReceiveState {
@@ -265,11 +277,11 @@ impl ReceiveState {
 
     fn take_in_frames(&mut self, bytes: &[u8], frames: &mut Vec<ParsedFrame>) -> Result<(), &'static str> {
         if self.unprocessed_bytes.is_empty() {
-            let parsed = parse_frames(bytes, frames)?;
+            let parsed = parse_frames(bytes, frames, self.allow_large_inline)?;
             self.keep_unprocessed(&bytes[parsed..])?;
         } else {
             self.keep_unprocessed(bytes)?;
-            let parsed = parse_frames(&self.unprocessed_bytes, frames)?;
+            let parsed = parse_frames(&self.unprocessed_bytes, frames, self.allow_large_inline)?;
             self.unprocessed_bytes.drain(..parsed);
         }
         if self.unprocessed_bytes.len() > self.byte_limit {
@@ -1030,6 +1042,7 @@ impl TransportWindows {
             bytes_taken: 0,
             times_found_drained: 0,
             byte_limit,
+            allow_large_inline: is_socket,
         };
         let mut frames = Vec::new();
         let mut malformed_handover =
@@ -1103,7 +1116,10 @@ impl TransportWindows {
         if !self.is_open() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let (location, inline_payload) = if payload.len() > MAX_INLINE_PAYLOAD_SIZE {
+        let is_socket = matches!(self.shared.stream, Stream::Socket { .. });
+        let (location, inline_payload) = if payload.len() > MAX_INLINE_PAYLOAD_SIZE
+            && (!is_socket || !attachments.is_empty() || payload.len() > MAX_SOCKET_INLINE_PAYLOAD_SIZE)
+        {
             attachments.push(Attachment::from_descriptor(copy_payload_to_section(payload)?));
             (SHARED_MEMORY_PAYLOAD, &[][..])
         } else {
@@ -1402,7 +1418,7 @@ impl BlockingChannel {
         }
         loop {
             let mut frames = Vec::new();
-            let parsed = parse_frames(&state.unprocessed_bytes, &mut frames)
+            let parsed = parse_frames(&state.unprocessed_bytes, &mut frames, false)
                 .map_err(|what| io::Error::new(io::ErrorKind::InvalidData, what))?;
             if let Some(frame) = frames.into_iter().next() {
                 if frame.attachments.is_some() || parsed != state.unprocessed_bytes.len() {

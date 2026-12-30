@@ -38,8 +38,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    println!("cargo:rerun-if-changed=cbindgen.toml");
-    println!("cargo:rerun-if-changed=src/ffi.rs");
+    ladybird_build_support::rerun_if_changed(&manifest_dir.join("cbindgen.toml"));
+    ladybird_build_support::rerun_if_changed(&manifest_dir.join("src/ffi.rs"));
 
     let config = cbindgen::Config::from_file(manifest_dir.join("cbindgen.toml"))?;
     ladybird_build_support::generate_ffi_header_strict(
