@@ -183,8 +183,13 @@ static Optional<size_t> index_of_typed_text_suggestion(String const& query, Vect
     return index_of_exact_search_suggestion(query, suggestions);
 }
 
-OmniboxDestination resolve_omnibox_destination(StringView text, OmniboxDestinationKind destination_kind, Optional<SearchEngine> const& search_engine, AppendTLD append_tld)
+OmniboxDestination resolve_omnibox_destination(StringView text, OmniboxDestinationKind destination_kind, Optional<SearchEngine> const& search_engine, AppendTLD append_tld, ReadonlySpan<SearchEngine> available_search_engines)
 {
+    if (auto alias = resolve_search_engine_alias(text, available_search_engines); alias.has_value()) {
+        if (auto aliased_url = URL::Parser::basic_parse(alias->engine.format_search_query_for_navigation(alias->query)); aliased_url.has_value())
+            return OmniboxSearch { aliased_url.release_value() };
+    }
+
     Optional<URL::URL> search_url;
     if (search_engine.has_value())
         search_url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(text.trim_whitespace()));

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <AK/Span.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <LibURL/Forward.h>
@@ -23,5 +24,12 @@ struct SearchEngine {
     String query_url;
     Optional<String> suggestions_url {};
 };
+
+struct ResolvedSearchAlias {
+    SearchEngine engine;
+    StringView query;
+};
+
+WEBVIEW_API Optional<ResolvedSearchAlias> resolve_search_engine_alias(StringView input, ReadonlySpan<SearchEngine> available_search_engines = {});
 
 }

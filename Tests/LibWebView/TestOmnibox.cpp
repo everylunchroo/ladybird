@@ -2234,6 +2234,14 @@ TEST_CASE(destination_of_committed_text)
     EXPECT_EQ(resolve("tel:123"sv, OmniboxDestinationKind::URL, engine, AppendTLD::No), "open tel:123, or https://search.example/?q=tel%3A123"sv);
     EXPECT_EQ(resolve("tel:123"sv, OmniboxDestinationKind::URL, {}, AppendTLD::No), "open tel:123, or None"sv);
     EXPECT_EQ(resolve("tel:123"sv, OmniboxDestinationKind::Search, engine, AppendTLD::No), "search https://search.example/?q=tel%3A123"sv);
+
+    // Search engine @alias prefix dispatches to built-in or configured search engines (#14548).
+    EXPECT_EQ(resolve("@g ladybird browser"sv, OmniboxDestinationKind::Search, engine, AppendTLD::No), "search https://www.google.com/search?q=ladybird%20browser"sv);
+    EXPECT_EQ(resolve("@gh ladybird"sv, OmniboxDestinationKind::URL, {}, AppendTLD::No), "search https://github.com/search?q=ladybird"sv);
+    EXPECT_EQ(resolve("@unknown query"sv, OmniboxDestinationKind::Search, engine, AppendTLD::No), "search https://search.example/?q=%40unknown%20query"sv);
+    Array custom_engines { WebView::SearchEngine { "Docs"_string, "https://docs.example/?s=%s"_string } };
+    auto custom_dest = WebView::resolve_omnibox_destination("@docs api"sv, OmniboxDestinationKind::Search, engine, AppendTLD::No, custom_engines);
+    EXPECT_EQ(custom_dest.get<WebView::OmniboxSearch>().url.serialize(), "https://docs.example/?s=api"sv);
 }
 
 TEST_CASE(scenario_a_typed_address_and_the_same_remote_phrase_offer_one_search)
