@@ -627,6 +627,7 @@ ViewState View::current_state() const
     state.handle = handle();
     state.is_loading = is_loading();
     state.zoom_level = zoom_level();
+    state.zoom_is_per_tab = zoom_is_per_tab();
     state.can_navigate_back = can_navigate_back();
     state.can_navigate_forward = can_navigate_forward();
     state.is_node_picker_active = is_node_picker_active();
@@ -654,6 +655,7 @@ ViewState View::current_state() const
     }
     state.input_method_state = input_method_state();
     state.page_mute_state = page_mute_state();
+    state.last_mute_extension_id = last_mute_extension_id();
     state.visible_tab_indicators = visible_tab_indicators();
     state.shared_display_sources = shared_display_sources();
     state.page_background_color = page_background_color();

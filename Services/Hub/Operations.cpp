@@ -580,6 +580,21 @@ public:
         hub_finish_reply(exchange(m_reply, nullptr), true, buffer.data().span(), attachments);
     }
 
+    template<typename First, typename Second, typename... Rest>
+    void operator()(First const& first, Second const& second, Rest const&... rest)
+    {
+        IPC::MessageBuffer buffer;
+        IPC::Encoder encoder { buffer };
+        auto encode = [&](auto const& field) { MUST(encoder.encode(field)); };
+        encode(first);
+        encode(second);
+        (encode(rest), ...);
+        if (buffer.is_too_big_to_send())
+            return hub_finish_reply(exchange(m_reply, nullptr), false, {}, {});
+        auto attachments = IPC::release_raw_attachments(buffer.take_attachments());
+        hub_finish_reply(exchange(m_reply, nullptr), true, buffer.data().span(), attachments);
+    }
+
 private:
     PendingReply* m_reply;
 };
@@ -587,6 +602,23 @@ private:
 void hub_view_request_selected_text(View* view, PendingReply* reply)
 {
     view->selected_text()->when_resolved([reply = Answer { reply }](ByteString& text) mutable { reply(text); });
+}
+
+void hub_view_capture_live_state(View* view, bool include_sensitive_fields, PendingReply* reply)
+{
+    view->capture_live_page_state(include_sensitive_fields, [reply = Answer { reply }](Optional<URL::Origin> origin, Optional<URL::URL> url, Optional<String> state_json) mutable {
+        reply(origin, url, state_json);
+    });
+}
+
+void hub_view_restore_live_state(View* view, Arguments::ViewRestoreLiveState& arguments)
+{
+    view->restore_live_page_state(arguments.expected_origin, arguments.expected_url, arguments.state_json);
+}
+
+void hub_view_set_page_mute_state(View* view, Arguments::ViewSetPageMuteState& arguments)
+{
+    view->set_page_mute_state(arguments.mute_state, arguments.extension_id.value_or(String {}));
 }
 
 void hub_view_request_close_preflight(View* view, PendingReply* reply)

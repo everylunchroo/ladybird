@@ -121,6 +121,13 @@ public:
     Optional<Web::HTML::ConsoleInputCompletion> complete_js_console_input(StringView input);
     ErrorOr<WebView::DebuggerObjectProperties> console_object_properties(u64 object_id);
     void run_javascript(StringView js_source);
+    struct LivePageStateCapture {
+        Optional<URL::Origin> origin;
+        Optional<URL::URL> url;
+        Optional<String> state_json;
+    };
+    LivePageStateCapture capture_live_page_state(bool include_sensitive_fields);
+    void restore_live_page_state(URL::Origin const& expected_origin, URL::URL const& expected_url, String const& state_json);
     virtual void did_output_js_console_message(WebView::ConsoleOutput const&) override;
 
     Vector<Web::CSS::StyleSheetIdentifier> list_style_sheets() const;

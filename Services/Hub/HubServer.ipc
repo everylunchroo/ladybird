@@ -17,6 +17,7 @@
 #include <LibWebCommon/CSS/PreferredMotion.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/MuteState.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/MediaSession/MediaSessionState.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
@@ -224,6 +225,8 @@ endpoint HubServer
     view_reset_compositor_layer_raster_counts(u64 view_id) =|
     view_save_screenshot(u64 view_id, Gfx::ShareableBitmap bitmap) =|
     view_request_selected_text(u64 view_id) => async (ByteString text)
+    view_capture_live_state(u64 view_id, bool include_sensitive_fields) => async (Optional<URL::Origin> origin, Optional<URL::URL> url, Optional<String> state_json)
+    view_restore_live_state(u64 view_id, URL::Origin expected_origin, URL::URL expected_url, String state_json) =|
     view_request_close_preflight(u64 view_id) => async (bool may_close)
     view_request_page_dumps(u64 view_id) => async (String dumps)
     view_add_page_to_snapshot_list(u64 view_id) => async (bool was_added)
@@ -340,6 +343,7 @@ endpoint HubServer
     view_zoom_in(u64 view_id) =|
     view_zoom_out(u64 view_id) =|
     view_reset_zoom(u64 view_id) =|
+    view_set_zoom_state(u64 view_id, double zoom_level, bool is_per_tab) =|
     view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom) =|
     view_set_scales_frames_to_fit(u64 view_id, bool scales_frames_to_fit) =|
     view_enable_picture_in_picture_controls(u64 view_id) =|
@@ -360,6 +364,7 @@ endpoint HubServer
     view_set_marked_text_from_input_method(u64 view_id, Utf16String text) =|
     view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     view_toggle_page_mute_state(u64 view_id) =|
+    view_set_page_mute_state(u64 view_id, Web::HTML::MuteState mute_state, Optional<String> extension_id) =|
     view_stop_sharing_display(u64 view_id) =|
     view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type) =|
     view_request_close(u64 view_id) =|

@@ -283,6 +283,17 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
+    fn view_capture_live_state(
+        &mut self,
+        message: messages::ViewCaptureLiveState,
+        reply: Reply<messages::ViewCaptureLiveStateResponse>,
+    ) -> Result<(), Misbehavior> {
+        if let Some(view) = self.browser.find(message.view_id) {
+            message.apply(view, reply);
+        }
+        Ok(())
+    }
+
     fn view_request_page_dumps(
         &mut self,
         message: messages::ViewRequestPageDumps,
@@ -666,6 +677,7 @@ impl Handler for Rc<Service> {
         view_exit_pointer_lock => ViewExitPointerLock,
         view_did_capture_pointer => ViewDidCapturePointer,
         view_stop_sharing_display => ViewStopSharingDisplay,
+        view_restore_live_state => ViewRestoreLiveState,
     }}
 
     view_commands! { find, push_state {
@@ -689,6 +701,7 @@ impl Handler for Rc<Service> {
         view_zoom_in => ViewZoomIn,
         view_zoom_out => ViewZoomOut,
         view_reset_zoom => ViewResetZoom,
+        view_set_zoom_state => ViewSetZoomState,
         view_set_display_metadata => ViewSetDisplayMetadata,
         view_set_scales_frames_to_fit => ViewSetScalesFramesToFit,
         view_enable_picture_in_picture_controls => ViewEnablePictureInPictureControls,
@@ -705,6 +718,7 @@ impl Handler for Rc<Service> {
         view_node_picker_cancel => ViewNodePickerCancel,
         view_color_picker_update => ViewColorPickerUpdate,
         view_toggle_page_mute_state => ViewTogglePageMuteState,
+        view_set_page_mute_state => ViewSetPageMuteState,
         view_take_and_save_screenshot => ViewTakeAndSaveScreenshot,
         view_request_close => ViewRequestClose,
         view_exit_fullscreen => ViewExitFullscreen,

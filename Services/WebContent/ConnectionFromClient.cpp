@@ -2161,6 +2161,31 @@ void ConnectionFromClient::resume_saved_page(Web::PageId page_id)
         Web::let_saved_page_go_on(page->page());
 }
 
+void ConnectionFromClient::capture_live_page_state(Web::PageId page_id, bool include_sensitive_fields, IPC::Reply<Optional<URL::Origin>, Optional<URL::URL>, Optional<String>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        reply({}, {}, {});
+        return;
+    }
+    for (auto const& navigable : page->page().hosted_navigables()) {
+        navigable->save_persisted_state_to_active_session_history_entry();
+        auto entry = navigable->active_session_history_entry();
+        if (!entry)
+            continue;
+        if (auto persisted_state = Web::HTML::create_session_history_entry_persisted_state(*entry); persisted_state.has_value())
+            async_did_save_session_history_entry_state(page_id, navigable->id(), persisted_state.release_value());
+    }
+    auto captured = page->capture_live_page_state(include_sensitive_fields);
+    reply(move(captured.origin), move(captured.url), move(captured.state_json));
+}
+
+void ConnectionFromClient::restore_live_page_state(Web::PageId page_id, URL::Origin expected_origin, URL::URL expected_url, String state_json)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->restore_live_page_state(expected_origin, expected_url, state_json);
+}
+
 void ConnectionFromClient::start_sending_console_output(Web::PageId page_id, bool messages, bool errors)
 {
     if (auto page = this->page(page_id); page.has_value())

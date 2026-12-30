@@ -144,7 +144,13 @@ public:
     void zoom_in() { HubConnection::the().async_view_zoom_in(view_id()); }
     void zoom_out() { HubConnection::the().async_view_zoom_out(view_id()); }
     void reset_zoom() { HubConnection::the().async_view_reset_zoom(view_id()); }
+    void set_zoom_state(double zoom_level, bool is_per_tab)
+    {
+        if (m_view_id != 0 && HubConnection::the_if_connected())
+            HubConnection::the().async_view_set_zoom_state(view_id(), zoom_level, is_per_tab);
+    }
     double zoom_level() const { return m_state.zoom_level; }
+    bool zoom_is_per_tab() const { return m_state.zoom_is_per_tab; }
     double device_pixel_ratio() const { return m_device_pixel_ratio; }
     Optional<u64> display_id() const { return m_display_id; }
     // The display the view is on started a refresh at this time, and starts one every interval from then on.
@@ -198,7 +204,15 @@ public:
     void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0) { HubConnection::the().async_view_commit_text_from_input_method(view_id(), text, replacement_start, replacement_length); }
     InputMethodState const& input_method_state() const { return m_state.input_method_state; }
     Web::HTML::MuteState page_mute_state() const { return m_state.page_mute_state; }
+    Optional<String> const& last_mute_extension_id() const { return m_state.last_mute_extension_id; }
     void toggle_page_mute_state() { HubConnection::the().async_view_toggle_page_mute_state(view_id()); }
+    void set_page_mute_state(Web::HTML::MuteState mute_state, Optional<String> extension_id = {})
+    {
+        if (m_view_id != 0 && HubConnection::the_if_connected())
+            HubConnection::the().async_view_set_page_mute_state(view_id(), mute_state, move(extension_id));
+    }
+    void capture_live_page_state(bool include_sensitive_fields, Function<void(Optional<URL::Origin>, Optional<URL::URL>, Optional<String>)> on_complete);
+    void restore_live_page_state(URL::Origin const& expected_origin, URL::URL const& expected_url, String const& state_json);
     bool tab_indicator_visible(WebView::TabIndicator indicator) const { return m_state.visible_tab_indicators.contains_slow(indicator); }
     Vector<ScreenCapture::SourceDescription> const& shared_display_sources() const { return m_state.shared_display_sources; }
     // What the indicator of the tab's sharing says, and its tool tip, which names each source by its label.

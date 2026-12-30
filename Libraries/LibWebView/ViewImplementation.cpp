@@ -1950,6 +1950,13 @@ void ViewImplementation::set_zoom_is_per_tab(bool per_tab)
     ExtensionTabs::view_did_change(*this);
 }
 
+void ViewImplementation::set_zoom_state(double zoom_level, bool is_per_tab)
+{
+    m_zoom_is_per_tab = is_per_tab;
+    m_zoom_level = clamp_zoom_level(zoom_level);
+    update_zoom();
+}
+
 void ViewImplementation::reset_zoom()
 {
     set_zoom_and_update_settings(1.0);
@@ -4230,6 +4237,30 @@ void ViewImplementation::debug_request(ByteString const& request, ByteString con
 void ViewImplementation::run_javascript(String const& js_source)
 {
     page().async_run_javascript(js_source);
+}
+
+void ViewImplementation::capture_live_page_state(bool include_sensitive_fields, Function<void(Optional<URL::Origin>, Optional<URL::URL>, Optional<String>)> on_complete)
+{
+    if (!has_traversable() || is_discarded() || !page().is_open()) {
+        on_complete({}, {}, {});
+        return;
+    }
+
+    page().async_capture_live_page_state(include_sensitive_fields, m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<Messages::WebContentServer::CaptureLivePageStateResponse> reply) mutable {
+        if (reply.is_error()) {
+            on_complete({}, {}, {});
+            return;
+        }
+        auto response = reply.release_value();
+        on_complete(response.take_origin(), response.take_url(), response.take_state_json());
+    }));
+}
+
+void ViewImplementation::restore_live_page_state(URL::Origin const& expected_origin, URL::URL const& expected_url, String const& state_json)
+{
+    if (!has_traversable() || is_discarded() || !page().is_open())
+        return;
+    page().async_restore_live_page_state(expected_origin, expected_url, state_json);
 }
 
 void ViewImplementation::js_console_input(String const& js_source, DevTools::DevToolsDelegate::OnScriptEvaluationComplete on_complete)

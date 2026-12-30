@@ -323,6 +323,33 @@ void RemoteView::take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap
     }));
 }
 
+void RemoteView::capture_live_page_state(bool include_sensitive_fields, Function<void(Optional<URL::Origin>, Optional<URL::URL>, Optional<String>)> on_complete)
+{
+    if (m_view_id == 0 || !HubConnection::the_if_connected()) {
+        on_complete({}, {}, {});
+        return;
+    }
+
+    HubConnection::the().async_view_capture_live_state(view_id(), include_sensitive_fields, m_replies.track([on_complete = move(on_complete)](IPC::ReplyOr<Messages::HubServer::ViewCaptureLiveStateResponse> reply) mutable {
+        if (reply.is_error()) {
+            if (reply.error() == IPC::ReplyError::Cancelled)
+                Core::deferred_invoke([on_complete = move(on_complete)] { on_complete({}, {}, {}); });
+            else
+                on_complete({}, {}, {});
+            return;
+        }
+        auto response = reply.release_value();
+        on_complete(response.take_origin(), response.take_url(), response.take_state_json());
+    }));
+}
+
+void RemoteView::restore_live_page_state(URL::Origin const& expected_origin, URL::URL const& expected_url, String const& state_json)
+{
+    if (m_view_id == 0 || !HubConnection::the_if_connected())
+        return;
+    HubConnection::the().async_view_restore_live_state(view_id(), expected_origin, expected_url, state_json);
+}
+
 void RemoteView::did_refresh_display(MonotonicTime refresh_time, AK::Duration refresh_interval)
 {
     if (auto* hub = HubConnection::the_if_connected(); hub && m_display_id.has_value())

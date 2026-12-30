@@ -7,8 +7,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/JsonValue.h>
 #include <AK/Math.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
@@ -2387,6 +2389,1006 @@ void PageClient::run_javascript(StringView js_source)
 
     if (!completed_normally)
         dbgln("Exception :(");
+}
+
+static constexpr size_t LIVE_PAGE_STATE_MAX_BYTES = 512 * KiB;
+
+static constexpr Array<StringView, 2> live_page_state_capture_script_chunks = {
+    R"JS(
+try {
+    const START = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const now = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const BUDGET_MS = 15;
+    const MAX_BYTES = 512 * 1024;
+    const MAX_EDITABLE_CHARS = 128 * 1024;
+    const MAX_SCROLLERS = 32;
+    const MAX_IFRAME_DEPTH = 3;
+    let visitedNodes = 0;
+    const timedOut = () => ((++visitedNodes & 63) === 0) && ((now() - START) > BUDGET_MS);
+
+    const ALWAYS_SKIP_INPUT_TYPES = new Set(['hidden', 'file', 'submit', 'reset', 'button', 'image']);
+    const SENSITIVE_AUTOCOMPLETE = new Set(['current-password', 'new-password', 'one-time-code']);
+    const SENSITIVE_PATTERN = /(?:^|[^a-z0-9])(otp|cvv|cvc|csc|one[-_ ]?time[-_ ]?code|passcode|password|passwd|cc[-_ ]?(?:number|num|exp|csc|cvv|cvc|name|given[-_ ]?name|additional[-_ ]?name|family[-_ ]?name|type)|card[-_ ]?number|credit[-_ ]?card|security[-_ ]?code|ssn)(?:$|[^a-z0-9])/i;
+
+    const getInputType = (el) => {
+        const raw = (el.getAttribute('type') || 'text').toLowerCase().trim();
+        return raw || 'text';
+    };
+
+    const isSensitiveElement = (el, tag) => {
+        if (tag === 'input') {
+            const type = getInputType(el);
+            if (ALWAYS_SKIP_INPUT_TYPES.has(type))
+                return true;
+            if (!INCLUDE_SENSITIVE && type === 'password')
+                return true;
+        }
+        if (INCLUDE_SENSITIVE)
+            return false;
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        if (ac) {
+            for (const token of ac.split(/\s+/)) {
+                if (SENSITIVE_AUTOCOMPLETE.has(token) || token.startsWith('cc-'))
+                    return true;
+            }
+        }
+        const meta = [
+            el.getAttribute('name') || '',
+            el.id || '',
+            el.getAttribute('aria-label') || '',
+            el.getAttribute('placeholder') || '',
+            el.getAttribute('data-testid') || '',
+        ].join(' ');
+        return meta.length > 0 && SENSITIVE_PATTERN.test(meta);
+    };
+
+    const formIdentifier = (el, doc) => {
+        const form = el.form;
+        if (!form)
+            return '';
+        if (form.id)
+            return '#' + form.id;
+        const name = form.getAttribute('name');
+        if (name)
+            return 'n:' + name;
+        try {
+            const idx = Array.prototype.indexOf.call(doc.forms, form);
+            if (idx >= 0)
+                return 'i:' + idx;
+        } catch {}
+        return '';
+    };
+
+    const buildStructuralPath = (el, root, doc) => {
+        const path = [];
+        let cur = el;
+        let steps = 0;
+        while (cur && cur !== root && cur !== doc.documentElement && steps < 32) {
+            const parent = cur.parentNode;
+            if (!parent || !parent.children)
+                break;
+            const children = parent.children;
+            let index = -1;
+            for (let i = 0; i < children.length; ++i) {
+                if (children[i] === cur) {
+                    index = i;
+                    break;
+                }
+            }
+            if (index < 0)
+                break;
+            path.push(index);
+            cur = parent;
+            steps++;
+        }
+        path.reverse();
+        return path;
+    };
+
+    const rootTagCache = new WeakMap();
+    const getByTag = (root, tag) => {
+        let map = rootTagCache.get(root);
+        if (!map) {
+            map = new Map();
+            rootTagCache.set(root, map);
+        }
+        let list = map.get(tag);
+        if (!list) {
+            try {
+                list = Array.from(root.querySelectorAll(tag));
+            } catch {
+                list = [];
+            }
+            map.set(tag, list);
+        }
+        return list;
+    };
+
+    const buildSingleRootLocator = (el, root, doc) => {
+        const tag = el.tagName.toLowerCase();
+        const loc = { tag };
+        const id = el.id || '';
+        const name = el.getAttribute('name') || '';
+        const type = tag === 'input' ? getInputType(el) : '';
+        const form = (tag === 'input' || tag === 'textarea' || tag === 'select') ? formIdentifier(el, doc) : '';
+        const testid = el.getAttribute('data-testid') || '';
+        const aria = el.getAttribute('aria-label') || '';
+        const ph = el.getAttribute('placeholder') || '';
+
+        if (id) loc.id = id;
+        if (name) loc.name = name;
+        if (type) loc.type = type;
+        if (form) loc.form = form;
+        if (testid) loc.testid = testid;
+        if (aria) loc.aria = aria;
+        if (ph) loc.ph = ph;
+
+        const path = buildStructuralPath(el, root, doc);
+        if (path.length > 0)
+            loc.path = path;
+
+        if (id || name || testid || aria || ph) {
+            const candidates = getByTag(root, tag);
+            let sameMatchIdx = 0;
+            for (let i = 0; i < candidates.length; ++i) {
+                const c = candidates[i];
+                if (c === el) {
+                    if (sameMatchIdx > 0)
+                        loc.sameMatchIdx = sameMatchIdx;
+                    break;
+                }
+                if (id && c.id !== id) continue;
+                if (name && (c.getAttribute('name') || '') !== name) continue;
+                if (type && getInputType(c) !== type) continue;
+                if (form && formIdentifier(c, doc) !== form) continue;
+                if (testid && (c.getAttribute('data-testid') || '') !== testid) continue;
+                if (aria && (c.getAttribute('aria-label') || '') !== aria) continue;
+                if (ph && (c.getAttribute('placeholder') || '') !== ph) continue;
+                sameMatchIdx++;
+            }
+        }
+        return loc;
+    };
+
+    const buildLocator = (el, doc) => {
+        const root = el.getRootNode ? el.getRootNode() : doc;
+        const loc = buildSingleRootLocator(el, root, doc);
+        if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && root.host) {
+            const chain = [];
+            let host = root.host;
+            let guard = 0;
+            while (host && guard++ < 8) {
+                const hostRoot = host.getRootNode ? host.getRootNode() : doc;
+                chain.push(buildSingleRootLocator(host, hostRoot, doc));
+                if (hostRoot instanceof ShadowRoot && hostRoot.host)
+                    host = hostRoot.host;
+                else
+                    break;
+            }
+            chain.reverse();
+            loc.shadow = chain;
+        }
+        return loc;
+    };
+
+    const nodePathFromHost = (node, host) => {
+        const path = [];
+        let cur = node;
+        let guard = 0;
+        while (cur && cur !== host && guard++ < 64) {
+            const parent = cur.parentNode;
+            if (!parent)
+                return null;
+            const children = parent.childNodes;
+            let idx = -1;
+            for (let i = 0; i < children.length; ++i) {
+                if (children[i] === cur) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0)
+                return null;
+            path.push(idx);
+            cur = parent;
+        }
+        if (cur !== host)
+            return null;
+        path.reverse();
+        return path;
+    };
+)JS"sv,
+    R"JS(
+    const captureDoc = (doc, win, depth) => {
+        if (!doc || !doc.documentElement)
+            return null;
+
+        let deepestActive = null;
+        try {
+            let ae = doc.activeElement;
+            let guard = 0;
+            while (ae && ae.shadowRoot && ae.shadowRoot.activeElement && guard++ < 8)
+                ae = ae.shadowRoot.activeElement;
+            if (ae && ae !== doc.body && ae !== doc.documentElement)
+                deepestActive = ae;
+        } catch {}
+
+        const fields = [];
+        const selects = [];
+        const editables = [];
+        const media = [];
+        const scrollers = [];
+        const iframes = [];
+
+        const scrollEl = doc.scrollingElement || doc.documentElement;
+        const viewportScroll = {
+            x: Math.round(win.scrollX || (scrollEl ? scrollEl.scrollLeft : 0) || 0),
+            y: Math.round(win.scrollY || (scrollEl ? scrollEl.scrollTop : 0) || 0),
+        };
+
+        let docSel = null;
+        try {
+            const s = win.getSelection ? win.getSelection() : null;
+            if (s && s.rangeCount > 0 && s.anchorNode && s.focusNode)
+                docSel = s;
+        } catch {}
+
+        const stack = [doc.documentElement];
+        while (stack.length > 0) {
+            if (timedOut())
+                break;
+            const el = stack.pop();
+            if (!el || el.nodeType !== 1)
+                continue;
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template')
+                continue;
+
+            const isFocused = el === deepestActive;
+
+            if (tag === 'input' || tag === 'textarea') {
+                if (!isSensitiveElement(el, tag)) {
+                    const type = tag === 'input' ? getInputType(el) : 'textarea';
+                    if (type === 'checkbox' || type === 'radio') {
+                        if (isFocused || el.checked !== el.defaultChecked || (type === 'checkbox' && el.indeterminate)) {
+                            const entry = {
+                                loc: buildLocator(el, doc),
+                                tag,
+                                type,
+                                c: !!el.checked,
+                            };
+                            if (type === 'checkbox' && el.indeterminate)
+                                entry.ind = true;
+                            fields.push(entry);
+                        }
+                    } else {
+                        const val = el.value;
+                        const defVal = el.defaultValue;
+                        if (isFocused || val !== defVal) {
+                            const entry = {
+                                loc: buildLocator(el, doc),
+                                tag,
+                                type,
+                                v: val,
+                            };
+                            try {
+                                if (typeof el.selectionStart === 'number') {
+                                    entry.ss = el.selectionStart;
+                                    entry.se = el.selectionEnd;
+                                    if (el.selectionDirection)
+                                        entry.sd = el.selectionDirection;
+                                }
+                            } catch {}
+                            fields.push(entry);
+                        }
+                    }
+                }
+            } else if (tag === 'select') {
+                let modified = isFocused;
+                const opts = el.options || [];
+                if (!modified) {
+                    for (let i = 0; i < opts.length; ++i) {
+                        if (opts[i].selected !== opts[i].defaultSelected) {
+                            modified = true;
+                            break;
+                        }
+                    }
+                }
+                if (modified) {
+                    const so = [];
+                    for (let i = 0; i < opts.length; ++i) {
+                        if (opts[i].selected)
+                            so.push({ i, v: opts[i].value });
+                    }
+                    selects.push({
+                        loc: buildLocator(el, doc),
+                        m: !!el.multiple,
+                        si: el.selectedIndex,
+                        so,
+                    });
+                }
+            } else if (tag === 'video' || tag === 'audio') {
+                const src = el.currentSrc || el.getAttribute('src') || '';
+                const t = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+                const playing = !el.paused && !el.ended;
+                const rate = Number.isFinite(el.playbackRate) ? el.playbackRate : 1;
+                const vol = Number.isFinite(el.volume) ? el.volume : 1;
+                if (src && (t > 0 || playing || el.muted || rate !== 1 || vol !== 1)) {
+                    media.push({
+                        loc: buildLocator(el, doc),
+                        tag,
+                        src,
+                        t,
+                        p: playing,
+                        r: rate,
+                        m: !!el.muted,
+                        vol,
+                    });
+                }
+            } else if (tag === 'iframe' && depth < MAX_IFRAME_DEPTH) {
+                try {
+                    const childDoc = el.contentDocument;
+                    const childWin = el.contentWindow;
+                    if (childDoc && childWin && childDoc.location && childDoc.location.origin === win.location.origin) {
+                        const childState = captureDoc(childDoc, childWin, depth + 1);
+                        if (childState) {
+                            iframes.push({
+                                loc: buildLocator(el, doc),
+                                url: childDoc.URL || '',
+                                state: childState,
+                            });
+                        }
+                    }
+                } catch {}
+            } else if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) {
+                if (!isSensitiveElement(el, tag)) {
+                    const html = el.innerHTML || '';
+                    if ((isFocused || html.length > 0) && html.length <= MAX_EDITABLE_CHARS) {
+                        const entry = {
+                            loc: buildLocator(el, doc),
+                            html,
+                        };
+                        if (docSel && el.contains(docSel.anchorNode) && el.contains(docSel.focusNode)) {
+                            const ap = nodePathFromHost(docSel.anchorNode, el);
+                            const fp = nodePathFromHost(docSel.focusNode, el);
+                            if (ap && fp) {
+                                entry.sel = {
+                                    a: { p: ap, o: docSel.anchorOffset },
+                                    f: { p: fp, o: docSel.focusOffset },
+                                };
+                            }
+                        }
+                        editables.push(entry);
+                    }
+                }
+            }
+
+            if (scrollers.length < MAX_SCROLLERS && el !== doc.documentElement && el !== doc.body && el !== scrollEl) {
+                const st = el.scrollTop || 0;
+                const sl = el.scrollLeft || 0;
+                if ((st > 0 || sl > 0) && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
+                    scrollers.push({
+                        loc: buildLocator(el, doc),
+                        x: Math.round(sl),
+                        y: Math.round(st),
+                    });
+                }
+            }
+
+            if (el.shadowRoot && el.shadowRoot.children) {
+                const sc = el.shadowRoot.children;
+                for (let i = sc.length - 1; i >= 0; --i)
+                    stack.push(sc[i]);
+            }
+            const children = el.children;
+            if (children) {
+                for (let i = children.length - 1; i >= 0; --i)
+                    stack.push(children[i]);
+            }
+        }
+
+        const out = {};
+        if (viewportScroll.x !== 0 || viewportScroll.y !== 0)
+            out.scroll = viewportScroll;
+        if (fields.length > 0)
+            out.fields = fields;
+        if (selects.length > 0)
+            out.selects = selects;
+        if (editables.length > 0)
+            out.editables = editables;
+        if (media.length > 0)
+            out.media = media;
+        if (scrollers.length > 0)
+            out.scrollers = scrollers;
+        if (iframes.length > 0)
+            out.iframes = iframes;
+        if (deepestActive && !isSensitiveElement(deepestActive, deepestActive.tagName.toLowerCase()))
+            out.active = buildLocator(deepestActive, doc);
+
+        return Object.keys(out).length > 0 ? out : null;
+    };
+
+    const payload = captureDoc(document, window, 0);
+    if (!payload)
+        return '';
+
+    const byteLen = (str) => {
+        if (typeof TextEncoder !== 'undefined')
+            return new TextEncoder().encode(str).length;
+        return str.length * 2;
+    };
+
+    payload.v = 1;
+    let serialized = JSON.stringify(payload);
+    while (byteLen(serialized) > MAX_BYTES) {
+        if (payload.editables && payload.editables.length > 0) {
+            let maxIdx = 0;
+            for (let i = 1; i < payload.editables.length; ++i) {
+                if ((payload.editables[i].html || '').length > (payload.editables[maxIdx].html || '').length)
+                    maxIdx = i;
+            }
+            payload.editables.splice(maxIdx, 1);
+            if (payload.editables.length === 0) delete payload.editables;
+        } else if (payload.iframes && payload.iframes.length > 0) {
+            payload.iframes.pop();
+            if (payload.iframes.length === 0) delete payload.iframes;
+        } else if (payload.scrollers && payload.scrollers.length > 0) {
+            payload.scrollers.pop();
+            if (payload.scrollers.length === 0) delete payload.scrollers;
+        } else if (payload.fields && payload.fields.length > 0) {
+            payload.fields.pop();
+            if (payload.fields.length === 0) delete payload.fields;
+        } else {
+            return '';
+        }
+        serialized = JSON.stringify(payload);
+    }
+    return serialized;
+} catch {
+    return '';
+}
+)JS"sv,
+};
+
+static constexpr Array<StringView, 2> live_page_state_restore_script_chunks = {
+    R"JS(
+try {
+    const ROOT_DATA = JSON.parse(RAW);
+    if (!ROOT_DATA || typeof ROOT_DATA !== 'object')
+        return;
+
+    const MAX_RETRY_MS = 3000;
+    const THROTTLE_MS = 75;
+    const inputValSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const inputCheckedSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
+    const textareaValSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    const selectIdxSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex')?.set;
+    const optionSelSetter = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected')?.set;
+
+    let aborted = false;
+    const cleanups = [];
+    const abortAll = () => {
+        if (aborted)
+            return;
+        aborted = true;
+        while (cleanups.length > 0) {
+            try { cleanups.pop()(); } catch {}
+        }
+    };
+
+    const getInputType = (el) => (el.getAttribute('type') || 'text').toLowerCase().trim() || 'text';
+    const formIdentifier = (el, doc) => {
+        const form = el.form;
+        if (!form) return '';
+        if (form.id) return '#' + form.id;
+        const name = form.getAttribute('name');
+        if (name) return 'n:' + name;
+        try {
+            const idx = Array.prototype.indexOf.call(doc.forms, form);
+            if (idx >= 0) return 'i:' + idx;
+        } catch {}
+        return '';
+    };
+
+    const resolvePath = (root, path, expectedTag, expectedType) => {
+        if (!Array.isArray(path) || path.length === 0)
+            return null;
+        let cur = root.nodeType === 9 ? root.documentElement : root;
+        if (!cur)
+            return null;
+        for (let i = 0; i < path.length; ++i) {
+            const children = cur.children;
+            if (!children || path[i] < 0 || path[i] >= children.length)
+                return null;
+            cur = children[path[i]];
+        }
+        if (!cur || cur.tagName.toLowerCase() !== expectedTag)
+            return null;
+        if (expectedType && expectedTag === 'input' && getInputType(cur) !== expectedType)
+            return null;
+        return cur;
+    };
+
+    const findInSingleRoot = (root, loc, doc) => {
+        if (!root || !loc || !loc.tag)
+            return null;
+        const idx = loc.sameMatchIdx || 0;
+        if (loc.id && idx === 0 && typeof root.getElementById === 'function') {
+            const byId = root.getElementById(loc.id);
+            if (byId && byId.tagName.toLowerCase() === loc.tag
+                && (!loc.type || getInputType(byId) === loc.type)) {
+                return byId;
+            }
+        }
+
+        let candidates = [];
+        try {
+            candidates = Array.from(root.querySelectorAll(loc.tag));
+        } catch {
+            candidates = [];
+        }
+
+        const hasSignals = !!(loc.id || loc.name || loc.testid || loc.aria || loc.ph || loc.form);
+        if (hasSignals && candidates.length > 0) {
+            const exact = [];
+            for (let i = 0; i < candidates.length; ++i) {
+                const c = candidates[i];
+                if (loc.id && c.id !== loc.id) continue;
+                if (loc.name && (c.getAttribute('name') || '') !== loc.name) continue;
+                if (loc.type && getInputType(c) !== loc.type) continue;
+                if (loc.form && formIdentifier(c, doc) !== loc.form) continue;
+                if (loc.testid && (c.getAttribute('data-testid') || '') !== loc.testid) continue;
+                if (loc.aria && (c.getAttribute('aria-label') || '') !== loc.aria) continue;
+                if (loc.ph && (c.getAttribute('placeholder') || '') !== loc.ph) continue;
+                exact.push(c);
+            }
+            if (exact.length > idx)
+                return exact[idx];
+            if (exact.length === 1)
+                return exact[0];
+
+            let best = null;
+            let bestScore = 0;
+            for (let i = 0; i < candidates.length; ++i) {
+                const c = candidates[i];
+                if (loc.type && getInputType(c) !== loc.type) continue;
+                let score = 0;
+                if (loc.testid && (c.getAttribute('data-testid') || '') === loc.testid) score += 6;
+                if (loc.name && (c.getAttribute('name') || '') === loc.name) score += 5;
+                if (loc.aria && (c.getAttribute('aria-label') || '') === loc.aria) score += 4;
+                if (loc.ph && (c.getAttribute('placeholder') || '') === loc.ph) score += 3;
+                if (loc.form && formIdentifier(c, doc) === loc.form) score += 2;
+                if (loc.id && c.id === loc.id) score += 6;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = c;
+                }
+            }
+            if (best && bestScore >= 4)
+                return best;
+        }
+
+        const byPath = resolvePath(root, loc.path, loc.tag, loc.type);
+        if (byPath)
+            return byPath;
+        return null;
+    };
+
+    const findElement = (doc, loc) => {
+        if (!loc)
+            return null;
+        let root = doc;
+        if (Array.isArray(loc.shadow)) {
+            for (let i = 0; i < loc.shadow.length; ++i) {
+                const host = findInSingleRoot(root, loc.shadow[i], doc);
+                if (!host || !host.shadowRoot)
+                    return null;
+                root = host.shadowRoot;
+            }
+        }
+        return findInSingleRoot(root, loc, doc);
+    };
+
+    const setNativeValue = (el, value) => {
+        const prev = el.value;
+        if (prev === value)
+            return;
+        const setter = el.tagName === 'TEXTAREA' ? textareaValSetter : inputValSetter;
+        if (setter) setter.call(el, value);
+        else el.value = value;
+        const tracker = el._valueTracker;
+        if (tracker && typeof tracker.setValue === 'function') {
+            try { tracker.setValue(prev); } catch {}
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const setNativeChecked = (el, checked, indeterminate) => {
+        const prev = el.checked;
+        const indDiff = typeof indeterminate === 'boolean' && el.indeterminate !== indeterminate;
+        if (prev === checked && !indDiff)
+            return;
+        if (inputCheckedSetter) inputCheckedSetter.call(el, checked);
+        else el.checked = checked;
+        if (typeof indeterminate === 'boolean')
+            el.indeterminate = indeterminate;
+        const tracker = el._valueTracker;
+        if (tracker && typeof tracker.setValue === 'function') {
+            try { tracker.setValue(String(prev)); } catch {}
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const restoreSelectionOnEditable = (el, selInfo, win) => {
+        if (!selInfo || !selInfo.a || !selInfo.f || !win.getSelection)
+            return;
+        const resolveChildPath = (host, path) => {
+            let cur = host;
+            for (let i = 0; i < path.length; ++i) {
+                if (!cur.childNodes || path[i] < 0 || path[i] >= cur.childNodes.length)
+                    return null;
+                cur = cur.childNodes[path[i]];
+            }
+            return cur;
+        };
+        const aNode = resolveChildPath(el, selInfo.a.p);
+        const fNode = resolveChildPath(el, selInfo.f.p);
+        if (!aNode || !fNode)
+            return;
+        const clampOffset = (node, off) => {
+            const max = node.nodeType === 3 ? node.data.length : node.childNodes.length;
+            return Math.max(0, Math.min(off, max));
+        };
+        try {
+            const sel = win.getSelection();
+            const aOff = clampOffset(aNode, selInfo.a.o);
+            const fOff = clampOffset(fNode, selInfo.f.o);
+            if (typeof sel.setBaseAndExtent === 'function') {
+                sel.setBaseAndExtent(aNode, aOff, fNode, fOff);
+            } else {
+                const range = el.ownerDocument.createRange();
+                range.setStart(aNode, aOff);
+                range.setEnd(fNode, fOff);
+                sel.removeAllRanges();
+                sel.addRange(range);
+            }
+        } catch {}
+    };
+
+    const restoreMedia = (el, item) => {
+        const curSrc = el.currentSrc || el.getAttribute('src') || '';
+        if (item.src && curSrc && curSrc !== item.src)
+            return false;
+        try {
+            if (typeof item.m === 'boolean') el.muted = item.m;
+            if (typeof item.vol === 'number' && Number.isFinite(item.vol))
+                el.volume = Math.max(0, Math.min(1, item.vol));
+            if (typeof item.r === 'number' && Number.isFinite(item.r) && item.r > 0)
+                el.playbackRate = item.r;
+        } catch {}
+
+        const seekAndPlay = () => {
+            if (aborted)
+                return;
+            try {
+                if (typeof item.t === 'number' && Number.isFinite(item.t) && item.t > 0)
+                    el.currentTime = item.t;
+                if (item.p) {
+                    const p = el.play();
+                    if (p && typeof p.catch === 'function')
+                        p.catch(() => {});
+                }
+            } catch {}
+        };
+
+        if (el.readyState >= 1) {
+            seekAndPlay();
+        } else {
+            const onMeta = () => {
+                el.removeEventListener('loadedmetadata', onMeta);
+                seekAndPlay();
+            };
+            el.addEventListener('loadedmetadata', onMeta, { once: true });
+            cleanups.push(() => el.removeEventListener('loadedmetadata', onMeta));
+        }
+        return true;
+    };
+)JS"sv,
+    R"JS(
+    const restoreDoc = (doc, win, data) => {
+        if (!doc || !win || !data || aborted)
+            return;
+
+        const inputEvents = ['keydown', 'beforeinput', 'pointerdown', 'wheel', 'touchstart'];
+        const onTrustedInput = (e) => {
+            if (e && e.isTrusted)
+                abortAll();
+        };
+        for (const ev of inputEvents) {
+            win.addEventListener(ev, onTrustedInput, { capture: true, passive: true });
+            cleanups.push(() => win.removeEventListener(ev, onTrustedInput, { capture: true }));
+        }
+
+        const pendingFields = Array.isArray(data.fields) ? data.fields.slice() : [];
+        const pendingSelects = Array.isArray(data.selects) ? data.selects.slice() : [];
+        const pendingEditables = Array.isArray(data.editables) ? data.editables.slice() : [];
+        const pendingMedia = Array.isArray(data.media) ? data.media.slice() : [];
+        const pendingScrollers = Array.isArray(data.scrollers) ? data.scrollers.slice() : [];
+        const pendingIframes = Array.isArray(data.iframes) ? data.iframes.slice() : [];
+        let pendingActive = data.active || null;
+        let activeSelection = null;
+
+        const applyViewportScroll = () => {
+            if (aborted || !data.scroll)
+                return;
+            try {
+                const tx = data.scroll.x || 0;
+                const ty = data.scroll.y || 0;
+                if (tx !== 0 || ty !== 0)
+                    win.scrollTo(tx, ty);
+            } catch {}
+        };
+
+        const runPass = () => {
+            if (aborted)
+                return true;
+
+            for (let i = pendingFields.length - 1; i >= 0; --i) {
+                const item = pendingFields[i];
+                const el = findElement(doc, item.loc);
+                if (!el) continue;
+                if (item.type === 'checkbox' || item.type === 'radio') {
+                    setNativeChecked(el, !!item.c, item.ind);
+                } else if (typeof item.v === 'string') {
+                    setNativeValue(el, item.v);
+                    if (typeof item.ss === 'number' && typeof item.se === 'number') {
+                        try { el.setSelectionRange(item.ss, item.se, item.sd || 'none'); } catch {}
+                    }
+                }
+                pendingFields.splice(i, 1);
+            }
+
+            for (let i = pendingSelects.length - 1; i >= 0; --i) {
+                const item = pendingSelects[i];
+                const el = findElement(doc, item.loc);
+                if (!el) continue;
+                const opts = el.options || [];
+                let changed = false;
+                if (item.m && Array.isArray(item.so)) {
+                    const exactPairs = item.so.every((o) => o.i >= 0 && o.i < opts.length && opts[o.i].value === o.v);
+                    const wantedIdx = new Set(item.so.map((o) => o.i));
+                    const wantedVal = new Set(item.so.map((o) => o.v));
+                    for (let j = 0; j < opts.length; ++j) {
+                        const shouldSel = exactPairs ? wantedIdx.has(j) : wantedVal.has(opts[j].value);
+                        if (opts[j].selected !== shouldSel) {
+                            if (optionSelSetter) optionSelSetter.call(opts[j], shouldSel);
+                            else opts[j].selected = shouldSel;
+                            changed = true;
+                        }
+                    }
+                } else if (typeof item.si === 'number' && item.si >= -1 && item.si < opts.length) {
+                    let targetIdx = item.si;
+                    if (Array.isArray(item.so) && item.so.length === 1 && targetIdx >= 0 && opts[targetIdx].value !== item.so[0].v) {
+                        for (let j = 0; j < opts.length; ++j) {
+                            if (opts[j].value === item.so[0].v) {
+                                targetIdx = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (el.selectedIndex !== targetIdx) {
+                        if (selectIdxSetter) selectIdxSetter.call(el, targetIdx);
+                        else el.selectedIndex = targetIdx;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                pendingSelects.splice(i, 1);
+            }
+
+            for (let i = pendingEditables.length - 1; i >= 0; --i) {
+                const item = pendingEditables[i];
+                const el = findElement(doc, item.loc);
+                if (!el || !el.isContentEditable) continue;
+                if (typeof item.html === 'string' && el.innerHTML !== item.html) {
+                    el.innerHTML = item.html;
+                    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+                }
+                if (item.sel)
+                    activeSelection = { el, sel: item.sel };
+                pendingEditables.splice(i, 1);
+            }
+
+            for (let i = pendingMedia.length - 1; i >= 0; --i) {
+                const item = pendingMedia[i];
+                const el = findElement(doc, item.loc);
+                if (!el) continue;
+                if (restoreMedia(el, item))
+                    pendingMedia.splice(i, 1);
+            }
+
+            for (let i = pendingScrollers.length - 1; i >= 0; --i) {
+                const item = pendingScrollers[i];
+                const el = findElement(doc, item.loc);
+                if (!el) continue;
+                if (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth) {
+                    el.scrollLeft = item.x || 0;
+                    el.scrollTop = item.y || 0;
+                    pendingScrollers.splice(i, 1);
+                }
+            }
+
+            for (let i = pendingIframes.length - 1; i >= 0; --i) {
+                const item = pendingIframes[i];
+                const frame = findElement(doc, item.loc);
+                if (!frame) continue;
+                try {
+                    const childDoc = frame.contentDocument;
+                    const childWin = frame.contentWindow;
+                    if (childDoc && childWin && childDoc.location && childDoc.location.origin === win.location.origin) {
+                        restoreDoc(childDoc, childWin, item.state);
+                        pendingIframes.splice(i, 1);
+                    }
+                } catch {
+                    pendingIframes.splice(i, 1);
+                }
+            }
+
+            if (pendingActive) {
+                const el = findElement(doc, pendingActive);
+                if (el) {
+                    try {
+                        el.focus({ preventScroll: true });
+                        if (activeSelection && activeSelection.el === el)
+                            restoreSelectionOnEditable(el, activeSelection.sel, win);
+                    } catch {}
+                    pendingActive = null;
+                }
+            }
+
+            applyViewportScroll();
+
+            return pendingFields.length === 0
+                && pendingSelects.length === 0
+                && pendingEditables.length === 0
+                && pendingMedia.length === 0
+                && pendingScrollers.length === 0
+                && pendingIframes.length === 0
+                && pendingActive === null;
+        };
+
+        const allRestoredInitially = runPass();
+
+        if (data.scroll && !aborted) {
+            const rafId = win.requestAnimationFrame(() => {
+                if (!aborted) applyViewportScroll();
+            });
+            cleanups.push(() => win.cancelAnimationFrame(rafId));
+
+            const settle1 = win.setTimeout(() => {
+                if (!aborted) applyViewportScroll();
+            }, 120);
+            const settle2 = win.setTimeout(() => {
+                if (!aborted) applyViewportScroll();
+            }, 450);
+            cleanups.push(() => win.clearTimeout(settle1));
+            cleanups.push(() => win.clearTimeout(settle2));
+        }
+
+        if (!allRestoredInitially && !aborted && typeof MutationObserver !== 'undefined') {
+            let throttleTimer = null;
+            const observer = new MutationObserver(() => {
+                if (aborted || throttleTimer !== null)
+                    return;
+                throttleTimer = win.setTimeout(() => {
+                    throttleTimer = null;
+                    if (aborted)
+                        return;
+                    if (runPass()) {
+                        observer.disconnect();
+                    }
+                }, THROTTLE_MS);
+            });
+            const target = doc.documentElement || doc;
+            if (target)
+                observer.observe(target, { childList: true, subtree: true });
+
+            const stopTimer = win.setTimeout(() => {
+                observer.disconnect();
+                if (throttleTimer !== null) {
+                    win.clearTimeout(throttleTimer);
+                    throttleTimer = null;
+                }
+            }, MAX_RETRY_MS);
+
+            cleanups.push(() => {
+                observer.disconnect();
+                if (throttleTimer !== null) {
+                    win.clearTimeout(throttleTimer);
+                    throttleTimer = null;
+                }
+                win.clearTimeout(stopTimer);
+            });
+        }
+    };
+
+    restoreDoc(document, window, ROOT_DATA);
+} catch {}
+)JS"sv,
+};
+
+PageClient::LivePageStateCapture PageClient::capture_live_page_state(bool include_sensitive_fields)
+{
+    auto active_document = page().local_top_level_document();
+    if (!active_document)
+        return {};
+
+    auto origin = active_document->origin();
+    auto url = active_document->url();
+    if (origin.is_opaque() || !url.scheme().is_one_of("http"sv, "https"sv, "file"sv))
+        return {};
+
+    auto& settings = active_document->relevant_settings_object();
+    auto base_url = settings.api_base_url();
+
+    StringBuilder script_builder;
+    script_builder.append("(() => {\nconst INCLUDE_SENSITIVE = "sv);
+    script_builder.append(include_sensitive_fields ? "true"sv : "false"sv);
+    script_builder.append(";\n"sv);
+    for (auto chunk : live_page_state_capture_script_chunks)
+        script_builder.append(chunk);
+    script_builder.append("\n})();"sv);
+
+    auto script_source = Utf16String::from_utf8(script_builder.string_view());
+    auto script = Web::HTML::ClassicScript::create("(session-capture)", move(script_source), settings, move(base_url), 1, Web::HTML::ClassicScript::MutedErrors::Yes);
+    auto result = script->run_for_string_result();
+    if (!result.has_value())
+        return { move(origin), move(url), {} };
+
+    auto state_json = result->to_well_formed_utf8();
+    if (state_json.is_empty() || state_json.bytes().size() > LIVE_PAGE_STATE_MAX_BYTES)
+        return { move(origin), move(url), {} };
+
+    return { move(origin), move(url), move(state_json) };
+}
+
+void PageClient::restore_live_page_state(URL::Origin const& expected_origin, URL::URL const& expected_url, String const& state_json)
+{
+    if (state_json.is_empty() || state_json.bytes().size() > LIVE_PAGE_STATE_MAX_BYTES)
+        return;
+
+    auto active_document = page().local_top_level_document();
+    if (!active_document)
+        return;
+
+    auto document_origin = active_document->origin();
+    auto document_url = active_document->url();
+    if (expected_origin.is_opaque() || document_origin.is_opaque() || !document_origin.is_same_origin(expected_origin))
+        return;
+    if (!document_url.scheme().is_one_of("http"sv, "https"sv, "file"sv) || document_url.scheme() != expected_url.scheme())
+        return;
+    if (document_url.serialize_path() != expected_url.serialize_path())
+        return;
+
+    auto& settings = active_document->relevant_settings_object();
+    auto base_url = settings.api_base_url();
+
+    StringBuilder script_builder;
+    script_builder.append("(() => {\nconst RAW = "sv);
+    script_builder.append(JsonValue(state_json).serialized());
+    script_builder.append(";\n"sv);
+    for (auto chunk : live_page_state_restore_script_chunks)
+        script_builder.append(chunk);
+    script_builder.append("\n})();"sv);
+
+    auto script_source = Utf16String::from_utf8(script_builder.string_view());
+    auto script = Web::HTML::ClassicScript::create("(session-restore)", move(script_source), settings, move(base_url), 1, Web::HTML::ClassicScript::MutedErrors::Yes);
+    (void)script->run();
 }
 
 void PageClient::did_output_js_console_message(WebView::ConsoleOutput const& console_output)

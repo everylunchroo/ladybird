@@ -254,6 +254,8 @@ private:
     virtual void save_session_history_entry_states(Web::PageId page_id, IPC::Reply<> reply) override;
     virtual void save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit, IPC::Reply<Optional<String>> reply) override;
     virtual void resume_saved_page(Web::PageId page_id) override;
+    virtual void capture_live_page_state(Web::PageId page_id, bool include_sensitive_fields, IPC::Reply<Optional<URL::Origin>, Optional<URL::URL>, Optional<String>> reply) override;
+    virtual void restore_live_page_state(Web::PageId page_id, URL::Origin expected_origin, URL::URL expected_url, String state_json) override;
     virtual void start_sending_console_output(Web::PageId page_id, bool messages, bool errors) override;
     virtual void log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message) override;
 

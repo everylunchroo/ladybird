@@ -6,6 +6,7 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibIPC/File.h>
+#include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/MediaSession.h>
 #include <LibWebCommon/Bindings/Navigation.h>
@@ -251,6 +252,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     // closed, or let go on.
     save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit) => async (Optional<String> why_not_saved)
     resume_saved_page(Web::PageId page_id) =|
+    capture_live_page_state(Web::PageId page_id, bool include_sensitive_fields) => async (Optional<URL::Origin> origin, Optional<URL::URL> url, Optional<String> state_json)
+    restore_live_page_state(Web::PageId page_id, URL::Origin expected_origin, URL::URL expected_url, String state_json) =|
     start_sending_console_output(Web::PageId page_id, bool messages, bool errors) =|
     log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message) =|
     [RustReceiver] get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id) => async (String html)

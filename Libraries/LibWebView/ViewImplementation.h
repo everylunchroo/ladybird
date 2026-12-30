@@ -449,6 +449,7 @@ public:
     void set_zoom(double zoom_level);
     void set_zoom_and_update_settings(double zoom_level);
     void set_zoom_is_per_tab(bool);
+    void set_zoom_state(double zoom_level, bool is_per_tab);
     bool zoom_is_per_tab() const { return m_zoom_is_per_tab; }
     void reset_zoom();
     double zoom_level() const { return m_zoom_level; }
@@ -652,6 +653,8 @@ public:
     void debug_request(ByteString const& request, ByteString const& argument = {});
 
     void run_javascript(String const&);
+    void capture_live_page_state(bool include_sensitive_fields, Function<void(Optional<URL::Origin>, Optional<URL::URL>, Optional<String>)> on_complete);
+    void restore_live_page_state(URL::Origin const& expected_origin, URL::URL const& expected_url, String const& state_json);
     void js_console_input(String const&, DevTools::DevToolsDelegate::OnScriptEvaluationComplete);
     void exit_fullscreen();
     void deny_fullscreen_window();
