@@ -44,7 +44,7 @@ using Gfx::FFI::FontFacts;
 using Gfx::FFI::TypefaceFacts;
 
 static FontRasterizer s_font_rasterizer { FontRasterizer::Platform };
-static bool s_use_test_font_rendering { false };
+[[maybe_unused]] static bool s_use_test_font_rendering { false };
 
 #ifdef AK_OS_WINDOWS
 struct WindowsTextSettings {

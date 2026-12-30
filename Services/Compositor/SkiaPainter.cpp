@@ -989,6 +989,33 @@ void SkiaPainter::fill(RustFFI::FfiShape const& shape, RustFFI::FfiPaint const& 
         draw_shape(canvas_for_drawing(), shape, *skia_paint, paint);
 }
 
+static bool clip_line_to_rect(double x0, double y0, double dx, double dy, SkRect const& rect, double& t0, double& t1)
+{
+    t0 = 0.0;
+    t1 = 1.0;
+    auto clip_edge = [&](double p, double q) -> bool {
+        if (p == 0.0)
+            return q >= 0.0;
+        double r = q / p;
+        if (p < 0.0) {
+            if (r > t1)
+                return false;
+            if (r > t0)
+                t0 = r;
+        } else {
+            if (r < t0)
+                return false;
+            if (r < t1)
+                t1 = r;
+        }
+        return true;
+    };
+    return clip_edge(-dx, x0 - rect.left())
+        && clip_edge(dx, rect.right() - x0)
+        && clip_edge(-dy, y0 - rect.top())
+        && clip_edge(dy, rect.bottom() - y0);
+}
+
 void SkiaPainter::stroke(RustFFI::FfiShape const& shape, RustFFI::Stroke const& stroke, RustFFI::FfiPaint const& paint)
 {
     auto skia_paint = skia_paint_of(paint);
@@ -999,8 +1026,47 @@ void SkiaPainter::stroke(RustFFI::FfiShape const& shape, RustFFI::Stroke const& 
     skia_paint->setStrokeCap(to_skia_cap(stroke.cap_style));
     skia_paint->setStrokeJoin(to_skia_join(stroke.join_style));
     skia_paint->setStrokeMiter(stroke.miter_limit);
-    skia_paint->setPathEffect(SkDashPathEffect::Make({ stroke.dash_array.data(), stroke.dash_array.size() }, stroke.dash_offset));
-    draw_shape(canvas_for_drawing(), shape, *skia_paint, paint);
+
+    auto& canvas = canvas_for_drawing();
+    auto dash_offset = stroke.dash_offset;
+    auto effective_shape = shape;
+    if (shape.kind == RustFFI::ShapeKind::Line && stroke.dash_array.size() >= 2 && (stroke.dash_array.size() % 2) == 0) {
+        double dash_period = 0.0;
+        bool valid_dashes = true;
+        for (float interval : stroke.dash_array) {
+            if (interval < 0.0f || !isfinite(interval)) {
+                valid_dashes = false;
+                break;
+            }
+            dash_period += static_cast<double>(interval);
+        }
+        if (valid_dashes && dash_period > 0.0) {
+            double const x0 = static_cast<double>(shape.from.x);
+            double const y0 = static_cast<double>(shape.from.y);
+            double const dx = static_cast<double>(shape.to.x) - x0;
+            double const dy = static_cast<double>(shape.to.y) - y0;
+            double const length = hypot(dx, dy);
+            if (length / dash_period > 256.0) {
+                SkRect clip_bounds;
+                if (!canvas.getLocalClipBounds(&clip_bounds))
+                    return;
+                float const margin = max(stroke.thickness, 1.0f) * 2.0f + static_cast<float>(min(dash_period, 4096.0));
+                clip_bounds.outset(margin, margin);
+                double t0 = 0.0;
+                double t1 = 1.0;
+                if (!clip_line_to_rect(x0, y0, dx, dy, clip_bounds, t0, t1))
+                    return;
+                if (t0 > 0.0 || t1 < 1.0) {
+                    effective_shape.from = { static_cast<float>(x0 + t0 * dx), static_cast<float>(y0 + t0 * dy) };
+                    effective_shape.to = { static_cast<float>(x0 + t1 * dx), static_cast<float>(y0 + t1 * dy) };
+                    dash_offset = static_cast<float>(fmod(static_cast<double>(stroke.dash_offset) + t0 * length, dash_period));
+                }
+            }
+        }
+    }
+
+    skia_paint->setPathEffect(SkDashPathEffect::Make({ stroke.dash_array.data(), stroke.dash_array.size() }, dash_offset));
+    draw_shape(canvas, effective_shape, *skia_paint, paint);
 }
 
 void SkiaPainter::push_clip(ReplayClip const& clip)
