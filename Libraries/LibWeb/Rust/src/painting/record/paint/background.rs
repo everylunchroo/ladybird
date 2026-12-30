@@ -1380,7 +1380,7 @@ fn paint_image_layer<O: Observer>(
                 &facts.content,
                 FloatRect::new(0.0, 0.0, tile_size.width as f32, tile_size.height as f32),
                 Some(image_rect.size()),
-                image_rendering,
+                inputs.image_rendering,
                 Blend::NORMAL,
                 tile_role(),
             );
