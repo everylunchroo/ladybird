@@ -1783,6 +1783,7 @@ void TabBar::mousePressEvent(QMouseEvent* event)
     m_wheel_scroll_animation->stop();
     auto pressed_tab = tab_index_at(event->pos());
     m_pressed_tab = (m_tab_widget && pressed_tab >= 0) ? m_tab_widget->tab(pressed_tab) : nullptr;
+    m_middle_pressed_on_empty_space = pressed_tab < 0 && event->button() == Qt::MiddleButton && m_tab_widget;
 
     if (pressed_tab >= 0) {
         auto rect_of_current_tab = visual_tab_rect(pressed_tab);
@@ -1798,7 +1799,7 @@ void TabBar::mousePressEvent(QMouseEvent* event)
         return;
     }
 
-    if (m_pressed_tab)
+    if (m_pressed_tab || m_middle_pressed_on_empty_space)
         event->accept();
     else
         event->ignore();
@@ -1848,6 +1849,7 @@ void TabBar::leaveEvent(QEvent* event)
     if (m_locked_tab_width.has_value())
         m_tab_width_unlock_timer->start();
 
+    m_wheel_tab_switch_remainder = 0;
     set_hovered_tab_index(-1);
     QTabBar::leaveEvent(event);
 }
@@ -1869,11 +1871,19 @@ void TabBar::mouseReleaseEvent(QMouseEvent* event)
 
     auto pressed_tab = m_pressed_tab;
     m_pressed_tab = nullptr;
+    auto middle_pressed_on_empty_space = m_middle_pressed_on_empty_space;
+    m_middle_pressed_on_empty_space = false;
 
-    if (event->button() == Qt::MiddleButton && pressed_tab && m_tab_widget) {
-        if (auto index = m_tab_widget->index_of(pressed_tab); index >= 0 && tab_index_at(event->pos()) == index) {
-            lock_tab_widths();
-            emit tabCloseRequested(index);
+    if (event->button() == Qt::MiddleButton && m_tab_widget) {
+        if (pressed_tab) {
+            if (auto index = m_tab_widget->index_of(pressed_tab); index >= 0 && tab_index_at(event->pos()) == index) {
+                lock_tab_widths();
+                emit tabCloseRequested(index);
+                event->accept();
+                return;
+            }
+        } else if (middle_pressed_on_empty_space && rect().contains(event->pos()) && tab_index_at(event->pos()) < 0) {
+            m_tab_widget->open_new_tab();
             event->accept();
             return;
         }
@@ -1882,7 +1892,7 @@ void TabBar::mouseReleaseEvent(QMouseEvent* event)
     if (tab_layout() == TabLayout::Horizontal)
         QTabBar::mouseReleaseEvent(event);
 
-    if (pressed_tab)
+    if (pressed_tab || middle_pressed_on_empty_space)
         event->accept();
 }
 
@@ -1899,14 +1909,38 @@ void TabBar::mouseDoubleClickEvent(QMouseEvent* event)
 
 void TabBar::wheelEvent(QWheelEvent* event)
 {
-    // Scrolling moves the tabs when they overflow, and never switches tabs.
+    auto is_horizontal = tab_layout() == TabLayout::Horizontal;
+    // Scrolling moves the tabs when they overflow. When a horizontal strip does not overflow, wheel notches cycle the active tab.
     auto scroll_limit = max_scroll_offset();
     if (scroll_limit <= 0) {
-        event->ignore();
+        if (!is_horizontal || count() <= 1) {
+            event->ignore();
+            return;
+        }
+
+        auto angle_delta = abs(event->angleDelta().x()) > abs(event->angleDelta().y())
+            ? event->angleDelta().x()
+            : event->angleDelta().y();
+        if (angle_delta == 0) {
+            event->ignore();
+            return;
+        }
+
+        if ((m_wheel_tab_switch_remainder > 0 && angle_delta < 0) || (m_wheel_tab_switch_remainder < 0 && angle_delta > 0))
+            m_wheel_tab_switch_remainder = 0;
+
+        m_wheel_tab_switch_remainder += angle_delta;
+        int steps = m_wheel_tab_switch_remainder / 120;
+        m_wheel_tab_switch_remainder %= 120;
+        if (steps != 0) {
+            auto target_index = clamp(currentIndex() - steps, 0, count() - 1);
+            if (target_index != currentIndex())
+                setCurrentIndex(target_index);
+        }
+        event->accept();
         return;
     }
 
-    auto is_horizontal = tab_layout() == TabLayout::Horizontal;
     // NB: On a horizontal strip, both a vertical wheel and a sideways swipe scroll the tabs.
     auto dominant_delta = [&](QPoint delta) {
         if (!is_horizontal)
@@ -3616,18 +3650,19 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     update_chrome_style();
 
     connect(m_tab_bar, &QTabBar::currentChanged, this, [this](int index) {
+        auto* current_tab = as_if<Tab>(m_stacked_widget->widget(index));
         // The tab being left keeps its omnibox's editing session for when it is shown again.
         if (auto* previous_tab = qobject_cast<Tab*>(m_stacked_widget->currentWidget()); previous_tab && m_stacked_widget->indexOf(previous_tab) != index)
             previous_tab->park_location_editing();
 
         // Showing a tab shows its waiting permission prompt, which is placed below the tab's location field, so the
         // field moves into the toolbar first.
-        m_toolbar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
+        m_toolbar->bind(current_tab);
 
         if (index >= 0 && index < m_stacked_widget->count())
             m_stacked_widget->setCurrentIndex(index);
 
-        m_bookmarks_bar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
+        m_bookmarks_bar->bind(current_tab);
         emit current_tab_changed(index);
         hold_sidebar_on_new_tab_page();
 
@@ -3872,6 +3907,7 @@ int TabWidget::index_of(Tab* widget) const
 
 void TabWidget::set_new_tab_action(QAction* action)
 {
+    m_new_tab_action = action;
     disconnect(m_new_tab_button, &QToolButton::clicked, nullptr, nullptr);
 
     if (!action)
@@ -3879,6 +3915,12 @@ void TabWidget::set_new_tab_action(QAction* action)
 
     m_new_tab_button->setToolTip(qformatted("New Tab  {}", action->shortcut().toString(QKeySequence::NativeText)));
     connect(m_new_tab_button, &QToolButton::clicked, action, &QAction::trigger);
+}
+
+void TabWidget::open_new_tab()
+{
+    if (m_new_tab_action)
+        m_new_tab_action->trigger();
 }
 
 void TabWidget::set_tab_bar_visible(bool visible)
@@ -4576,7 +4618,7 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
         update_tab_layout();
     }
 
-    if ((watched == m_tab_bar_row || watched == m_vertical_tab_bar_column) && window_has_chrome_in_titlebar(*this)) {
+    if (watched == m_tab_bar_row || watched == m_vertical_tab_bar_column) {
         auto is_empty_chrome_area = [this, watched](QPoint position) {
             if (watched == m_vertical_tab_bar_column) {
                 auto* child = m_vertical_tab_bar_column->childAt(position);
@@ -4586,25 +4628,44 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
             return m_tab_bar_row->childAt(position) == nullptr;
         };
 
-        if (event->type() == QEvent::MouseButtonDblClick) {
+        if (event->type() == QEvent::MouseButtonPress) {
             auto* mouse_event = static_cast<QMouseEvent*>(event);
-            if (mouse_event->button() == Qt::LeftButton && is_empty_chrome_area(mouse_event->pos())) {
-                toggle_window_maximized();
+            if (mouse_event->button() == Qt::MiddleButton && is_empty_chrome_area(mouse_event->pos())) {
+                m_middle_pressed_on_empty_tab_strip = true;
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto* mouse_event = static_cast<QMouseEvent*>(event);
+            if (mouse_event->button() == Qt::MiddleButton && m_middle_pressed_on_empty_tab_strip) {
+                m_middle_pressed_on_empty_tab_strip = false;
+                auto* widget = static_cast<QWidget*>(watched);
+                if (widget->rect().contains(mouse_event->pos()) && is_empty_chrome_area(mouse_event->pos()))
+                    open_new_tab();
                 return true;
             }
         }
 
-        if (event->type() == QEvent::MouseButtonPress) {
-            auto* mouse_event = static_cast<QMouseEvent*>(event);
-            if (mouse_event->button() == Qt::LeftButton && is_empty_chrome_area(mouse_event->pos()) && start_window_move())
-                return true;
-        }
+        if (window_has_chrome_in_titlebar(*this)) {
+            if (event->type() == QEvent::MouseButtonDblClick) {
+                auto* mouse_event = static_cast<QMouseEvent*>(event);
+                if (mouse_event->button() == Qt::LeftButton && is_empty_chrome_area(mouse_event->pos())) {
+                    toggle_window_maximized();
+                    return true;
+                }
+            }
 
-        if (event->type() == QEvent::ContextMenu) {
-            auto* context_menu_event = static_cast<QContextMenuEvent*>(event);
-            if (is_empty_chrome_area(context_menu_event->pos())) {
-                show_window_context_menu(*this, context_menu_event->globalPos());
-                return true;
+            if (event->type() == QEvent::MouseButtonPress) {
+                auto* mouse_event = static_cast<QMouseEvent*>(event);
+                if (mouse_event->button() == Qt::LeftButton && is_empty_chrome_area(mouse_event->pos()) && start_window_move())
+                    return true;
+            }
+
+            if (event->type() == QEvent::ContextMenu) {
+                auto* context_menu_event = static_cast<QContextMenuEvent*>(event);
+                if (is_empty_chrome_area(context_menu_event->pos())) {
+                    show_window_context_menu(*this, context_menu_event->globalPos());
+                    return true;
+                }
             }
         }
     }

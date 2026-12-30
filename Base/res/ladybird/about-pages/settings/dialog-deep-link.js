@@ -51,6 +51,15 @@ export function registerDialogDeepLink({ hash, tab, dialog, onOpen }) {
     });
 }
 
+export function openDialogDeepLink(hash) {
+    if (location.hash.slice(1) === hash) {
+        syncDialogs();
+        return;
+    }
+
+    location.hash = hash;
+}
+
 export function tabForDeepLink(hash) {
     return REGISTRY.get(hash)?.tab ?? hash;
 }

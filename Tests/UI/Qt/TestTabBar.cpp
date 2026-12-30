@@ -285,3 +285,26 @@ TEST_CASE(pressing_a_tab_close_button_stops_wheel_scrolling)
 
     EXPECT(close_button->mapToGlobal(button_position) == global_position);
 }
+
+TEST_CASE(horizontal_wheel_switches_tabs_when_strip_does_not_overflow)
+{
+    Ladybird::TabBar bar(nullptr);
+    populate_tab_bar(bar, 3);
+    bar.setCurrentIndex(0);
+
+    auto position = bar.tabRect(0).center();
+    auto send_wheel = [&](int angle_delta) {
+        QWheelEvent wheel_event(position, bar.mapToGlobal(position), {}, { 0, angle_delta }, Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(&bar, &wheel_event);
+        EXPECT(wheel_event.isAccepted());
+    };
+
+    send_wheel(-120);
+    EXPECT_EQ(bar.currentIndex(), 1);
+    send_wheel(-120);
+    EXPECT_EQ(bar.currentIndex(), 2);
+    send_wheel(-120);
+    EXPECT_EQ(bar.currentIndex(), 2);
+    send_wheel(120);
+    EXPECT_EQ(bar.currentIndex(), 1);
+}

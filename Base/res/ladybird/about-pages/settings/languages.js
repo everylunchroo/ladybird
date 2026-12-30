@@ -1,4 +1,4 @@
-import { registerDialogDeepLink } from "./dialog-deep-link.js";
+import { openDialogDeepLink, registerDialogDeepLink } from "./dialog-deep-link.js";
 
 const languagesAdd = document.querySelector("#languages-add");
 const languagesClose = document.querySelector("#languages-close");
@@ -21,9 +21,22 @@ function loadSettings(settings) {
     }
 }
 
+const LANGUAGE_DISPLAY_NAMES = new Intl.DisplayNames([], { type: "language", languageDisplay: "standard" });
+
 function languageDisplayName(language) {
-    const item = AVAILABLE_LANGUAGES.find(item => item.language === language);
-    return item.displayName;
+    const normalized = language.replaceAll("_", "-");
+    const item = AVAILABLE_LANGUAGES.find(
+        item => item.language === language || item.language.toLowerCase() === normalized.toLowerCase()
+    );
+    if (item) {
+        return item.displayName;
+    }
+
+    try {
+        return LANGUAGE_DISPLAY_NAMES.of(normalized) ?? language;
+    } catch {
+        return language;
+    }
 }
 
 function saveLanguages() {
@@ -151,7 +164,7 @@ registerDialogDeepLink({
 });
 
 languagesSettings.addEventListener("click", () => {
-    location.hash = "editLanguages";
+    openDialogDeepLink("editLanguages");
 });
 
 document.addEventListener("WebUILoaded", () => {
@@ -170,12 +183,10 @@ document.addEventListener("WebUIMessage", event => {
 // https://github.com/chromium/chromium/blob/main/ui/base/l10n/l10n_util.cc (see kAcceptLanguageList)
 // https://github.com/mozilla/gecko-dev/blob/master/intl/locale/language.properties
 const AVAILABLE_LANGUAGES = (() => {
-    const display = new Intl.DisplayNames([], { type: "language", languageDisplay: "standard" });
-
     const language = languageID => {
         return {
             language: languageID,
-            displayName: display.of(languageID),
+            displayName: LANGUAGE_DISPLAY_NAMES.of(languageID) ?? languageID,
         };
     };
 

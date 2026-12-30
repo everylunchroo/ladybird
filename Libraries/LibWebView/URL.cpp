@@ -297,6 +297,16 @@ Optional<URL::URL> sanitize_url(StringView location, Optional<SearchEngine> cons
     return URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(location));
 }
 
+Optional<URL::URL> sanitize_bookmark_url(StringView location)
+{
+    location = location.trim_whitespace();
+
+    if (auto url = URL::Parser::basic_parse(location); url.has_value() && url->scheme() == "javascript"sv)
+        return url;
+
+    return sanitize_url(location);
+}
+
 bool location_looks_like_url(StringView location, AppendTLD append_tld)
 {
     switch (classify_user_input(location, append_tld).classification) {

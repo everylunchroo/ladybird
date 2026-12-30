@@ -503,6 +503,12 @@ void Bookmarks::update_toggle_bookmark_action()
 
 void Bookmarks::open_url(URL::URL const& url) const
 {
+    if (url.scheme() == "javascript"sv) {
+        if (auto* tab = Application::the().active_tab())
+            tab->view().load(url);
+        return;
+    }
+
     if (auto* tab = Application::the().active_tab())
         tab->view().load_from_user_input(url);
     else

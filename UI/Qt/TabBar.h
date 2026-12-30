@@ -28,6 +28,7 @@
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WindowToolbar.h>
 
+#include <QAction>
 #include <QHash>
 #include <QLabel>
 #include <QPixmap>
@@ -38,7 +39,6 @@
 #include <QTabBar>
 #include <QWidget>
 
-class QAction;
 class QBoxLayout;
 class QContextMenuEvent;
 class QDragEnterEvent;
@@ -270,6 +270,7 @@ private:
     int m_hovered_tab_index { -1 };
     int m_hover_animation_tab_index { -1 };
     int m_scroll_offset { 0 };
+    int m_wheel_tab_switch_remainder { 0 };
     class WheelScrollAnimation;
     WheelScrollAnimation* m_wheel_scroll_animation { nullptr };
     qreal m_hover_progress { 0.0 };
@@ -315,6 +316,7 @@ private:
     QFont m_tab_title_texts_font;
     int m_tab_title_texts_dpi { 0 };
     QPointer<Tab> m_pressed_tab;
+    bool m_middle_pressed_on_empty_space { false };
     QPoint m_position_in_selected_tab_while_dragging;
     QPoint m_drag_start_position;
     // NB: A tab is dragged within its strip without a drag and drop session. It is drawn as a card that slides along the
@@ -383,6 +385,7 @@ public:
     void update_cpu_painting_bar();
 
     void set_new_tab_action(QAction* action);
+    void open_new_tab();
     void set_window_controls_visible(bool);
     void window_control_buttons_changed();
     bool start_window_move();
@@ -524,6 +527,7 @@ private:
     void did_get_view_of(Tab&);
     void forget_view_of(Tab&);
     QToolButton* m_new_tab_button { nullptr };
+    QPointer<QAction> m_new_tab_action;
     QToolButton* m_all_tabs_button { nullptr };
     bool m_show_all_tabs_button { false };
     ChromeHeaderButton* m_bookmarks_menu_button { nullptr };
@@ -593,6 +597,7 @@ private:
     SidebarPosition m_sidebar_motion_end;
     QVariantAnimation* m_sidebar_animation { nullptr };
     bool m_is_resizing_vertical_tabs { false };
+    bool m_middle_pressed_on_empty_tab_strip { false };
     bool m_is_updating_chrome_style { false };
     bool m_tab_updates_deferred { false };
     int m_vertical_tabs_expanded_width { 0 };

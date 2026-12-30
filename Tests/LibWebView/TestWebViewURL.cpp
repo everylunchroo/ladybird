@@ -437,6 +437,23 @@ TEST_CASE(location_to_search_or_url)
     expect_search_url_equals_sanitized_url("javascript:alert(1)"sv);
 }
 
+TEST_CASE(sanitize_bookmark_url)
+{
+    auto bookmarklet = WebView::sanitize_bookmark_url("javascript:alert(1)"sv);
+    VERIFY(bookmarklet.has_value());
+    EXPECT_EQ(bookmarklet->serialize(), "javascript:alert(1)"sv);
+
+    auto trimmed_bookmarklet = WebView::sanitize_bookmark_url("  javascript:void(0)  "sv);
+    VERIFY(trimmed_bookmarklet.has_value());
+    EXPECT_EQ(trimmed_bookmarklet->serialize(), "javascript:void(0)"sv);
+
+    auto https_bookmark = WebView::sanitize_bookmark_url("example.com"sv);
+    VERIFY(https_bookmark.has_value());
+    EXPECT_EQ(https_bookmark->serialize(), "https://example.com/"sv);
+
+    EXPECT(!WebView::sanitize_bookmark_url("not a url"sv).has_value());
+}
+
 TEST_CASE(single_label_host_with_path)
 {
     expect_url_equals_sanitized_url("http://qa--server/"sv, "qa--server/"sv);
