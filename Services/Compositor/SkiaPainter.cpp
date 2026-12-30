@@ -1041,10 +1041,10 @@ void SkiaPainter::stroke(RustFFI::FfiShape const& shape, RustFFI::Stroke const& 
             dash_period += static_cast<double>(interval);
         }
         if (valid_dashes && dash_period > 0.0) {
-            double const x0 = static_cast<double>(shape.from.x);
-            double const y0 = static_cast<double>(shape.from.y);
-            double const dx = static_cast<double>(shape.to.x) - x0;
-            double const dy = static_cast<double>(shape.to.y) - y0;
+            double const x0 = static_cast<double>(shape.from.x());
+            double const y0 = static_cast<double>(shape.from.y());
+            double const dx = static_cast<double>(shape.to.x()) - x0;
+            double const dy = static_cast<double>(shape.to.y()) - y0;
             double const length = hypot(dx, dy);
             if (length / dash_period > 256.0) {
                 SkRect clip_bounds;

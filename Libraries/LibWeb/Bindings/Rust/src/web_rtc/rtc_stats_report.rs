@@ -101,8 +101,8 @@ pub(super) fn resolve_promise_with_stats_report(
             if entry_type.is_string()
                 && entry_kind.is_string()
                 && entry_ssrc.is_finite_number()
-                && entry_type.to_utf16_string(vm).must().to_utf8_lossy() == "inbound-rtp"
-                && entry_kind.to_utf16_string(vm).must().to_utf8_lossy() == "video"
+                && entry_type.to_utf16_string(vm).must() == "inbound-rtp"
+                && entry_kind.to_utf16_string(vm).must() == "video"
             {
                 let ssrc_f64 = entry_ssrc.as_f64();
                 if ssrc_f64 >= 0.0 && ssrc_f64 <= f64::from(u32::MAX) && ssrc_f64.trunc() == ssrc_f64 {

@@ -689,7 +689,7 @@ void BrowserWindow::initialize_application_actions()
     // F11 toggles browser fullscreen mode (#16169).
     auto* fullscreen_shortcut = new QShortcut(QKeySequence(Qt::Key_F11), this, [this] {
         if (page_is_fullscreen()) {
-            m_fullscreen_mode->exit_fullscreen();
+            m_fullscreen_mode->exit(FullscreenMode::ExitInitiatedBy::UI);
             return;
         }
         if (isFullScreen()) {

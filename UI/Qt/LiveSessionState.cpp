@@ -547,7 +547,9 @@ static LiveTabState capture_tab_chrome_sync(Tab& tab, SessionTabId session_tab_i
             state.tab_id = session_tab_id;
             return state;
         }
-        return LiveTabState { .tab_id = session_tab_id };
+        LiveTabState state;
+        state.tab_id = session_tab_id;
+        return state;
     }
 
     LiveTabState state;
