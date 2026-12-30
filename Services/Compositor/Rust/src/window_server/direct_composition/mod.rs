@@ -12,14 +12,16 @@ mod device;
 mod remote_layer;
 mod surface;
 mod swap_chain;
+mod video;
 
 use super::{RemoteLayer, WindowServer};
 use crate::raster_host::{FrameHandOff, RasterHost};
 use libcompositing_rust::display_list::layers::WindowServerCompositing;
 use libcore_rust::process::terminate_immediately;
-use libgfx_rust::Color;
+use libgfx_rust::{Color, IntSize};
+use libmedia_rust::video_surface::VideoSurface;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 use windows::Win32::Foundation::PRESENTATION_ERROR_LOST;
@@ -34,7 +36,7 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionTexture,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIAdapter1, IDXGIFactory2,
@@ -75,6 +77,14 @@ fn is_loss_of_gpu(code: HRESULT) -> bool {
 }
 
 const MAXIMUM_COUNT_OF_COMPOSITION_TEXTURES_FILLED_WITH_COLORS: usize = 256;
+const MAXIMUM_COUNT_OF_PREPARED_VIDEO_TEXTURES: usize = 4;
+
+struct PreparedVideoTexture {
+    frame_id: u64,
+    shown_size: IntSize,
+    color_space: DXGI_COLOR_SPACE_TYPE,
+    texture: video::VideoCompositionTexture,
+}
 
 /// What a window server and its remote layers share.
 pub(super) struct Shared {
@@ -89,6 +99,9 @@ pub(super) struct Shared {
     /// device that made it.
     pub id: u64,
     composition_textures_filled_with_colors: RefCell<HashMap<Color, IDCompositionTexture>>,
+    nv12_video_composition_supported: Cell<Option<bool>>,
+    p010_video_composition_supported: Cell<Option<bool>>,
+    prepared_video_textures: RefCell<VecDeque<PreparedVideoTexture>>,
     layers: RefCell<Vec<Weak<RefCell<remote_layer::LayerState>>>>,
     holds_changes_off_screen: Cell<bool>,
 }
@@ -148,6 +161,101 @@ impl Shared {
         }
         textures.insert(color, texture.clone());
         Some(texture)
+    }
+
+    fn video_composition_support_cell(&self, bit_depth: u8) -> &Cell<Option<bool>> {
+        if bit_depth > 8 {
+            &self.p010_video_composition_supported
+        } else {
+            &self.nv12_video_composition_supported
+        }
+    }
+
+    fn create_video_composition_texture(
+        &self,
+        surface: &VideoSurface,
+        shown_size: IntSize,
+        color_space: DXGI_COLOR_SPACE_TYPE,
+    ) -> Option<video::VideoCompositionTexture> {
+        let device4 = self.device_showing_composition_textures.as_ref()?;
+        let d3d11_device1 = device::d3d11_device_for_composition_textures()?;
+        let support_cell = self.video_composition_support_cell(surface.bit_depth());
+        if support_cell.get() == Some(false) {
+            return None;
+        }
+        match video::VideoCompositionTexture::create(device4, &d3d11_device1, surface, shown_size, color_space) {
+            Ok(texture) => {
+                support_cell.set(Some(true));
+                Some(texture)
+            }
+            Err(video::CreateVideoCompositionTextureError::Windows {
+                error,
+                failed_in_set_source_rect,
+            }) => {
+                self.exit_if_gpu_was_lost(&error);
+                let odd_dimensions = shown_size.width % 2 != 0 || shown_size.height % 2 != 0;
+                if support_cell.get().is_none() && !(failed_in_set_source_rect && odd_dimensions) {
+                    ak::warnln!(
+                        "Compositor: DirectComposition cannot show {} video composition textures, falling back to Skia: {error}",
+                        if surface.bit_depth() > 8 { "P010" } else { "NV12" },
+                    );
+                    support_cell.set(Some(false));
+                }
+                None
+            }
+            Err(video::CreateVideoCompositionTextureError::InvalidSurface(reason)) => {
+                ak::warnln!("Compositor: Skipping DirectComposition video texture: {reason}");
+                None
+            }
+        }
+    }
+
+    fn prepare_video_composition_texture(
+        &self,
+        frame_id: u64,
+        surface: &VideoSurface,
+        shown_size: IntSize,
+        color_space: DXGI_COLOR_SPACE_TYPE,
+    ) -> bool {
+        if self.prepared_video_textures.borrow().iter().any(|entry| {
+            entry.frame_id == frame_id && entry.shown_size == shown_size && entry.color_space == color_space
+        }) {
+            return true;
+        }
+        let Some(texture) = self.create_video_composition_texture(surface, shown_size, color_space) else {
+            return false;
+        };
+        let mut cache = self.prepared_video_textures.borrow_mut();
+        while cache.len() >= MAXIMUM_COUNT_OF_PREPARED_VIDEO_TEXTURES {
+            cache.pop_front();
+        }
+        cache.push_back(PreparedVideoTexture {
+            frame_id,
+            shown_size,
+            color_space,
+            texture,
+        });
+        true
+    }
+
+    fn take_or_create_video_composition_texture(
+        &self,
+        frame_id: u64,
+        surface: &VideoSurface,
+        shown_size: IntSize,
+        color_space: DXGI_COLOR_SPACE_TYPE,
+    ) -> Option<video::VideoCompositionTexture> {
+        let cached = {
+            let mut cache = self.prepared_video_textures.borrow_mut();
+            cache
+                .iter()
+                .position(|entry| {
+                    entry.frame_id == frame_id && entry.shown_size == shown_size && entry.color_space == color_space
+                })
+                .and_then(|index| cache.remove(index))
+                .map(|entry| entry.texture)
+        };
+        cached.or_else(|| self.create_video_composition_texture(surface, shown_size, color_space))
     }
 }
 
@@ -264,6 +372,9 @@ impl DirectCompositionWindowServer {
                 dxgi_factory,
                 id: NEXT_WINDOW_SERVER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 composition_textures_filled_with_colors: RefCell::new(HashMap::new()),
+                nv12_video_composition_supported: Cell::new(None),
+                p010_video_composition_supported: Cell::new(None),
+                prepared_video_textures: RefCell::new(VecDeque::with_capacity(MAXIMUM_COUNT_OF_PREPARED_VIDEO_TEXTURES)),
                 layers: RefCell::new(Vec::new()),
                 holds_changes_off_screen: Cell::new(false),
             }),

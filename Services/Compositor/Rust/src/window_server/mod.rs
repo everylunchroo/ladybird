@@ -200,6 +200,14 @@ impl VideoFrameForWindowServer {
     pub fn surface(&self) -> *mut c_void {
         self.surface
     }
+
+    /// The hardware surface holding the frame's pixels, where the window server can show it directly.
+    #[cfg(windows)]
+    pub fn video_surface(&self) -> Option<&Arc<libmedia_rust::video_surface::VideoSurface>> {
+        frame_has_surface(&self.frame)
+            .then(|| self.frame.storage().surface())
+            .flatten()
+    }
 }
 
 // Whether the frame is in a surface the window server can show as it is. The window server shows one surface, so it

@@ -9,19 +9,24 @@
 
 use super::Shared;
 use super::child_windows::{create_child_window, destroy_child_window};
+use super::device;
 use super::surface::ShownTexture;
 use super::swap_chain::CompositionSwapChain;
+use super::video::{VideoCompositionTexture, dxgi_color_space_of};
 use crate::presenting::rect_of_size;
 use crate::surfaces::presentable_surface::{PresentableSurface, PresentableSurfaceLease};
 use crate::window_server::shown_sublayers::{NativeSublayers, ShownSublayers, SublayerKind};
 use crate::window_server::{
-    Frame, Group, MediaToShow, PlacedContent, RemoteLayer, SublayerContent, rect_fitting_frame,
+    Frame, Group, MediaToShow, PlacedContent, RemoteLayer, SublayerContent, VideoFrameAlpha,
+    VideoFrameForWindowServer, rect_fitting_frame,
 };
 use libcompositing_rust::display_list::window_server_placement::WindowServerPlacement;
 use libcompositing_rust::ipc_types::{Compositing_RemoteLayerHostHandle, Compositing_RemoteLayerHostKind};
 use libgfx_rust::{AffineTransform, Color, CornerRadii, CornerRadius, FloatRect, IntRect, IntSize, ScalingMode};
+use libmedia_rust::video_surface::VideoSurface;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 use windows::Win32::Foundation::{GetLastError, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::{
@@ -130,6 +135,38 @@ fn interpolation_mode_for_scaling_mode(scaling_mode: ScalingMode) -> DCOMPOSITIO
     }
 }
 
+fn shown_size_of_video_frame(frame: &VideoFrameForWindowServer, surface: &VideoSurface) -> IntSize {
+    let surface_size = surface.size();
+    IntSize {
+        width: frame.visible_size.width.min(surface_size.width()),
+        height: frame.visible_size.height.min(surface_size.height()),
+    }
+}
+
+enum ShownContent {
+    None,
+    Surface {
+        lease: PresentableSurfaceLease,
+        /// What the content visual shows `lease` by, where it needs no copy of the surface.
+        composition_texture: Option<ShownTexture>,
+    },
+    Video {
+        frame: Rc<VideoFrameForWindowServer>,
+        texture: VideoCompositionTexture,
+        shown_size: IntSize,
+        was_committed_to_window_server: bool,
+    },
+}
+
+struct ReplacedVideoFrame {
+    frame: Rc<VideoFrameForWindowServer>,
+    texture: VideoCompositionTexture,
+    was_committed_to_window_server: bool,
+}
+
+const TIME_BETWEEN_CHECKS_FOR_RELEASED_VIDEO_FRAMES: Duration = Duration::from_millis(8);
+const TIME_BETWEEN_CHECKS_WHILE_CHANGES_ARE_HELD: Duration = Duration::from_millis(16);
+
 /// The visuals a sublayer is shown with.
 pub(super) struct Visuals {
     /// The visual among the children of the group the sublayer is in, or of the frame: the visual that clips placed
@@ -143,9 +180,7 @@ pub(super) struct Visuals {
     /// Of placed content with a rounded clip, the visual between the outermost and the content visual, and its clip.
     rounded_clip_visual_and_clip: Option<(IDCompositionVisual2, IDCompositionRectangleClip)>,
     swap_chain: Option<CompositionSwapChain>,
-    content: Option<PresentableSurfaceLease>,
-    /// What the content visual shows `content` by, where it needs no copy of the surface.
-    composition_texture: Option<ShownTexture>,
+    content: ShownContent,
     /// What a group, a tile or a color was last shown with, so that a frame sets only what it changes.
     shown_group: Option<Group>,
     shown_rect: Option<IntRect>,
@@ -170,6 +205,7 @@ pub(super) struct Natives {
     shared: Rc<Shared>,
     frame_visual: IDCompositionVisual2,
     has_changes_to_show: bool,
+    replaced_video_frames: Vec<ReplacedVideoFrame>,
 }
 
 pub(super) struct LayerState {
@@ -222,6 +258,7 @@ impl DirectCompositionRemoteLayer {
                     shared: shared.clone(),
                     frame_visual,
                     has_changes_to_show: false,
+                    replaced_video_frames: Vec::new(),
                 },
                 window,
                 target: Some(target),
@@ -252,6 +289,20 @@ impl Drop for DirectCompositionRemoteLayer {
             let _ = unsafe { target.SetRoot(None) };
         }
         state.natives.shared.commit();
+
+        // Strict 3-step NVIDIA TDR-safe drop order:
+        // 1. Drop DComp + D3D11 handles while keeping the VideoFrameForWindowServer refs alive.
+        let mut frames_to_release = Vec::with_capacity(state.natives.replaced_video_frames.len());
+        for replaced in state.natives.replaced_video_frames.drain(..) {
+            let ReplacedVideoFrame { frame, texture, .. } = replaced;
+            drop(texture);
+            frames_to_release.push(frame);
+        }
+        // 2. Flush the D3D11 immediate context so deferred texture destruction executes before D3D12 reuse.
+        device::destroy_released_textures_of_d3d11_device();
+        // 3. Only now drop the video frames (which sends ReleaseFrame back to the decoder's D3D12 device).
+        drop(frames_to_release);
+
         destroy_child_window(state.window);
     }
 }
@@ -274,7 +325,42 @@ impl RemoteLayer for DirectCompositionRemoteLayer {
                     && surface.painting_surface().gpu_backend_context()
                         == self.state.borrow().natives.shared.gpu.backend_context
             }
-            MediaToShow::Video(_) => false,
+            MediaToShow::Video(frame) => {
+                if frame.alpha != VideoFrameAlpha::Opaque {
+                    return false;
+                }
+                let Some(color_space) = dxgi_color_space_of(&frame.color) else {
+                    return false;
+                };
+                let Some(surface) = frame.video_surface() else {
+                    return false;
+                };
+                let shown_size = shown_size_of_video_frame(frame, surface);
+                if shown_size.is_empty() {
+                    return false;
+                }
+                let mut state = self.state.borrow_mut();
+                let mut already_shown = false;
+                state.sublayers.for_each_native_mut(|visuals| {
+                    if let ShownContent::Video {
+                        frame: shown_frame,
+                        shown_size: old_shown_size,
+                        ..
+                    } = &visuals.content
+                        && shown_frame.id == frame.id
+                        && *old_shown_size == shown_size
+                    {
+                        already_shown = true;
+                    }
+                });
+                if already_shown {
+                    return true;
+                }
+                state
+                    .natives
+                    .shared
+                    .prepare_video_composition_texture(frame.id, surface, shown_size, color_space)
+            }
         }
     }
 
@@ -325,6 +411,13 @@ impl RemoteLayer for DirectCompositionRemoteLayer {
 
     fn show_nothing(&self) {
         self.state.borrow_mut().stop_showing_frame();
+    }
+
+    fn release_content_window_server_let_go_of(&self) -> Option<Duration> {
+        self.state
+            .borrow_mut()
+            .natives
+            .release_video_frames_window_server_let_go_of()
     }
 }
 
@@ -481,6 +574,13 @@ impl LayerState {
             if let Some(swap_chain) = &mut visuals.swap_chain {
                 swap_chain.show_drawing(&self.natives.shared);
             }
+            if let ShownContent::Video {
+                was_committed_to_window_server,
+                ..
+            } = &mut visuals.content
+            {
+                *was_committed_to_window_server = true;
+            }
         });
     }
 }
@@ -493,6 +593,59 @@ impl Natives {
             .show_in_visual(needs_blending, self.shared.id, device)
     }
 
+    fn keep_replaced_video_frame(&mut self, previous: ShownContent) {
+        if let ShownContent::Video {
+            frame,
+            texture,
+            was_committed_to_window_server,
+            ..
+        } = previous
+        {
+            self.replaced_video_frames.push(ReplacedVideoFrame {
+                frame,
+                texture,
+                was_committed_to_window_server,
+            });
+        }
+    }
+
+    fn release_video_frames_window_server_let_go_of(&mut self) -> Option<Duration> {
+        if self.replaced_video_frames.is_empty() {
+            return None;
+        }
+        if self.shared.holds_changes_off_screen() {
+            return Some(TIME_BETWEEN_CHECKS_WHILE_CHANGES_ARE_HELD);
+        }
+
+        let mut still_in_use = Vec::new();
+        let mut frames_to_release = Vec::new();
+        for replaced in self.replaced_video_frames.drain(..) {
+            if replaced.was_committed_to_window_server && replaced.texture.may_be_read_by_window_server() {
+                still_in_use.push(replaced);
+            } else {
+                // Strict 3-step NVIDIA TDR-safe drop order:
+                // 1. Drop DComp + D3D11 handles first while keeping VideoFrameForWindowServer alive.
+                let ReplacedVideoFrame { frame, texture, .. } = replaced;
+                drop(texture);
+                frames_to_release.push(frame);
+            }
+        }
+        self.replaced_video_frames = still_in_use;
+
+        if !frames_to_release.is_empty() {
+            // 2. Flush the D3D11 immediate context so deferred texture destruction executes now.
+            device::destroy_released_textures_of_d3d11_device();
+            // 3. Only now drop the video frames (which sends ReleaseFrame back to the decoder).
+            drop(frames_to_release);
+        }
+
+        if self.replaced_video_frames.is_empty() {
+            None
+        } else {
+            Some(TIME_BETWEEN_CHECKS_FOR_RELEASED_VIDEO_FRAMES)
+        }
+    }
+
     fn create_visuals(&mut self, kind: SublayerKind) -> windows::core::Result<Visuals> {
         let device = &self.shared.device;
         // SAFETY: The device is live.
@@ -503,8 +656,7 @@ impl Natives {
             clip: None,
             rounded_clip_visual_and_clip: None,
             swap_chain: None,
-            content: None,
-            composition_texture: None,
+            content: ShownContent::None,
             shown_group: None,
             shown_rect: None,
             shown_rect_in_surface: None,
@@ -546,12 +698,6 @@ impl Natives {
         content: PlacedContent,
         placement: &WindowServerPlacement,
     ) -> windows::core::Result<()> {
-        let PlacedContent::Surface(lease) = content else {
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_INVALIDARG,
-                "Only surfaces can be shown as sublayers",
-            ));
-        };
         let device = self.shared.device.clone();
         let (Some(clip), Some(content_visual)) = (visuals.clip.clone(), visuals.content_visual.clone()) else {
             return Ok(());
@@ -594,9 +740,21 @@ impl Natives {
             }
         }
 
-        let surface = lease.surface().clone();
-        let surface_size = surface.size();
-        if surface_size.is_empty() {
+        // For video, DirectComposition renders the composition texture at its source rect (`shown_size`), not the
+        // coded/padded surface size.
+        let content_size = match &content {
+            PlacedContent::Surface(lease) => lease.surface().size(),
+            PlacedContent::Video(frame) => {
+                let Some(surface) = frame.video_surface() else {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_INVALIDARG,
+                        "Video frame has no hardware surface for DirectComposition",
+                    ));
+                };
+                shown_size_of_video_frame(frame, surface)
+            }
+        };
+        if content_size.is_empty() {
             return Ok(());
         }
 
@@ -605,8 +763,8 @@ impl Natives {
             .content_to_viewport
             .translated(content_rect.x as f32, content_rect.y as f32)
             .scaled(
-                content_rect.width as f32 / surface_size.width as f32,
-                content_rect.height as f32 / surface_size.height as f32,
+                content_rect.width as f32 / content_size.width as f32,
+                content_rect.height as f32 / content_size.height as f32,
             );
         let content_to_viewport = placement.content_to_viewport;
         let border_mode = if content_to_viewport.b() == 0.0 && content_to_viewport.c() == 0.0 {
@@ -617,8 +775,8 @@ impl Natives {
         let surface_clip = D2D_RECT_F {
             left: 0.0,
             top: 0.0,
-            right: surface_size.width as f32,
-            bottom: surface_size.height as f32,
+            right: content_size.width as f32,
+            bottom: content_size.height as f32,
         };
         let matrix = matrix_of(transform);
         // SAFETY: The visual is live.
@@ -629,37 +787,102 @@ impl Natives {
             content_visual.SetBorderMode(border_mode)?;
         }
 
-        if visuals
-            .content
-            .as_ref()
-            .is_some_and(|shown| Rc::ptr_eq(shown.surface(), &surface))
-        {
-            return Ok(());
-        }
-        if let Some(composition_texture) = self.composition_texture_of(&surface, true) {
-            visuals.swap_chain = None;
-            surface.did_hand_to_window_server();
-            // SAFETY: The visual and the texture are live.
-            unsafe { content_visual.SetContent(composition_texture.texture()) }?;
-            visuals.composition_texture = Some(composition_texture);
-        } else {
-            if visuals.swap_chain.is_none() {
-                let swap_chain =
-                    CompositionSwapChain::create(&self.shared, surface_size, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
-                // SAFETY: The visual and the swap chain are live.
-                unsafe { content_visual.SetContent(&swap_chain.content()) }?;
-                visuals.swap_chain = Some(swap_chain);
-                visuals.composition_texture = None;
+        match content {
+            PlacedContent::Surface(lease) => {
+                let surface = lease.surface().clone();
+                if matches!(
+                    &visuals.content,
+                    ShownContent::Surface { lease: shown, .. } if Rc::ptr_eq(shown.surface(), &surface)
+                ) {
+                    return Ok(());
+                }
+                let next_content = if let Some(composition_texture) =
+                    self.composition_texture_of(&surface, true)
+                {
+                    visuals.swap_chain = None;
+                    surface.did_hand_to_window_server();
+                    // SAFETY: The visual and the texture are live.
+                    unsafe { content_visual.SetContent(composition_texture.texture()) }?;
+                    ShownContent::Surface {
+                        lease,
+                        composition_texture: Some(composition_texture),
+                    }
+                } else {
+                    if visuals.swap_chain.is_none() {
+                        let swap_chain =
+                            CompositionSwapChain::create(&self.shared, content_size, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+                        // SAFETY: The visual and the swap chain are live.
+                        unsafe { content_visual.SetContent(&swap_chain.content()) }?;
+                        visuals.swap_chain = Some(swap_chain);
+                    }
+                    visuals
+                        .swap_chain
+                        .as_mut()
+                        .expect("a swap chain the surface is copied into")
+                        .draw(surface.painting_surface(), content_size)?;
+                    self.has_changes_to_show = true;
+                    ShownContent::Surface {
+                        lease,
+                        composition_texture: None,
+                    }
+                };
+                let previous = std::mem::replace(&mut visuals.content, next_content);
+                self.keep_replaced_video_frame(previous);
+                Ok(())
             }
-            visuals
-                .swap_chain
-                .as_mut()
-                .expect("a swap chain the surface is copied into")
-                .draw(surface.painting_surface(), surface_size)?;
-            self.has_changes_to_show = true;
+            PlacedContent::Video(frame) => {
+                if matches!(
+                    &visuals.content,
+                    ShownContent::Video {
+                        frame: shown_frame,
+                        shown_size: old_shown_size,
+                        ..
+                    } if shown_frame.id == frame.id && *old_shown_size == content_size
+                ) {
+                    return Ok(());
+                }
+                let Some(color_space) = dxgi_color_space_of(&frame.color) else {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_INVALIDARG,
+                        "Video frame has an unsupported DXGI color space",
+                    ));
+                };
+                let Some(surface) = frame.video_surface() else {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_INVALIDARG,
+                        "Video frame has no hardware surface for DirectComposition",
+                    ));
+                };
+                let Some(texture) = self.shared.take_or_create_video_composition_texture(
+                    frame.id,
+                    surface,
+                    content_size,
+                    color_space,
+                ) else {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        "Failed to prepare a composition texture for a video frame",
+                    ));
+                };
+                visuals.swap_chain = None;
+                // SAFETY: The visual and the composition texture are live.
+                if let Err(error) = unsafe { content_visual.SetContent(texture.texture()) } {
+                    self.shared.exit_if_gpu_was_lost(&error);
+                    return Err(error);
+                }
+                let previous = std::mem::replace(
+                    &mut visuals.content,
+                    ShownContent::Video {
+                        frame,
+                        texture,
+                        shown_size: content_size,
+                        was_committed_to_window_server: false,
+                    },
+                );
+                self.keep_replaced_video_frame(previous);
+                Ok(())
+            }
         }
-        visuals.content = Some(lease);
-        Ok(())
     }
 
     /// A group visual has the group's transform and clips to the group's rect in its own pixels, which a visual's clip
@@ -716,12 +939,12 @@ impl Natives {
         visuals.shown_group = Some(*group);
     }
 
-    fn stop_showing_tile(visuals: &mut Visuals) {
+    fn stop_showing_tile(&mut self, visuals: &mut Visuals) {
         visuals.shown_rect = None;
         // SAFETY: The visual is live.
         if unsafe { visuals.outermost_visual.SetContent(None) }.is_ok() {
-            visuals.composition_texture = None;
-            visuals.content = None;
+            let previous = std::mem::replace(&mut visuals.content, ShownContent::None);
+            self.keep_replaced_video_frame(previous);
         }
     }
 
@@ -750,7 +973,7 @@ impl Natives {
             };
             if let Err(error) = result {
                 ak::warnln!("Compositor: Unable to place a tile: {error}");
-                Self::stop_showing_tile(visuals);
+                self.stop_showing_tile(visuals);
                 return;
             }
             visuals.shown_rect = Some(rect);
@@ -758,24 +981,34 @@ impl Natives {
         }
         let Some(composition_texture) = self.composition_texture_of(surface.surface(), !every_pixel_is_opaque) else {
             ak::warnln!("Compositor: The window server cannot show the surface of a tile");
-            Self::stop_showing_tile(visuals);
+            self.stop_showing_tile(visuals);
             return;
         };
-        if visuals
-            .composition_texture
-            .as_ref()
-            .is_none_or(|shown| shown.texture() != composition_texture.texture())
-        {
+        let is_shown = matches!(
+            &visuals.content,
+            ShownContent::Surface {
+                composition_texture: Some(shown),
+                ..
+            } if shown.texture() == composition_texture.texture()
+        );
+        if !is_shown {
             surface.surface().did_hand_to_window_server();
             // SAFETY: The visual and the texture are live.
             if let Err(error) = unsafe { tile_visual.SetContent(composition_texture.texture()) } {
                 ak::warnln!("Compositor: Unable to show the surface of a tile: {error}");
-                Self::stop_showing_tile(visuals);
+                self.stop_showing_tile(visuals);
                 return;
             }
-            visuals.content = Some(surface);
         }
-        visuals.composition_texture = Some(composition_texture);
+        // NB: Also where the tile shows the same surface as before, as it may need blending by now, or no longer.
+        let previous = std::mem::replace(
+            &mut visuals.content,
+            ShownContent::Surface {
+                lease: surface,
+                composition_texture: Some(composition_texture),
+            },
+        );
+        self.keep_replaced_video_frame(previous);
     }
 
     fn update_shown_color(&mut self, visuals: &mut Visuals, color: Color, rect: IntRect) {
@@ -835,13 +1068,20 @@ impl NativeSublayers for Natives {
 
     /// A composition texture reads as available again only once no visual has it as its content, not even one that is
     /// no longer in the tree, so a sublayer takes it out of its visual before the visual goes.
-    fn stop_showing(&mut self, visuals: Visuals) {
-        if visuals.composition_texture.is_some()
-            && let Some(content_visual) = &visuals.content_visual
+    fn stop_showing(&mut self, mut visuals: Visuals) {
+        if matches!(
+            visuals.content,
+            ShownContent::Surface {
+                composition_texture: Some(_),
+                ..
+            } | ShownContent::Video { .. }
+        ) && let Some(content_visual) = &visuals.content_visual
         {
             // SAFETY: The visual is live.
             let _ = unsafe { content_visual.SetContent(None) };
         }
+        let previous = std::mem::replace(&mut visuals.content, ShownContent::None);
+        self.keep_replaced_video_frame(previous);
     }
 
     fn remove_sublayers_of_group(&mut self, group: &Visuals) {
