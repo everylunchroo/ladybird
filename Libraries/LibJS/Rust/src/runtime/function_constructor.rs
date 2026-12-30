@@ -10,9 +10,8 @@ use std::collections::VecDeque;
 use ak::Utf16String;
 use liballocator::Vector;
 
-use crate::compile::ParsedDynamicFunction;
+use crate::compile::{ParsedDynamicFunction, SharedFunctionDescription};
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::{CompilationType, Vm};
 use crate::layout::cell::Gc;
 use crate::layout::function_object::EcmascriptFunctionObject;
@@ -300,8 +299,11 @@ impl FunctionConstructor {
     }
 }
 
-/// Small bounded cache for repeated dynamic `Function(...)` compilations with identical kind,
-/// parameters, body, and muted-errors state.
+/// Small bounded cache of parsed dynamic `Function(...)` descriptions keyed by kind, parameters,
+/// and body. Caching the immutable `SharedFunctionDescription` (instead of a GC
+/// `SharedFunctionInstanceData`) skips reparsing and shares immutable precompiled bytecode while
+/// still giving every dynamic function its own `SharedFunctionInstanceData`, `Executable`,
+/// inline-cache feedback, JIT compilation state, and `SourceCode`.
 pub struct DynamicFunctionCache {
     entries: RefCell<VecDeque<DynamicFunctionCacheEntry>>,
 }
@@ -311,8 +313,8 @@ struct DynamicFunctionCacheEntry {
     source_text: Utf16String,
     parameters: Vec<u16>,
     body: Vec<u16>,
-    muted_errors: bool,
-    function_data: Gc<SharedFunctionInstanceData>,
+    description: SharedFunctionDescription,
+    source_url: Option<Utf16String>,
 }
 
 impl Default for DynamicFunctionCache {
@@ -337,19 +339,17 @@ impl DynamicFunctionCache {
         source_text: &Utf16String,
         parameters: &[u16],
         body: &[u16],
-        muted_errors: bool,
-    ) -> Option<Gc<SharedFunctionInstanceData>> {
+    ) -> Option<(SharedFunctionDescription, Option<Utf16String>)> {
         let entries = self.entries.borrow();
         for entry in entries.iter().rev() {
             if entry.kind == kind
-                && entry.muted_errors == muted_errors
                 && entry.parameters.len() == parameters.len()
                 && entry.body.len() == body.len()
                 && entry.parameters.as_slice() == parameters
                 && entry.body.as_slice() == body
                 && entry.source_text == *source_text
             {
-                return Some(entry.function_data);
+                return Some((entry.description.clone(), entry.source_url.clone()));
             }
         }
         None
@@ -361,12 +361,13 @@ impl DynamicFunctionCache {
         source_text: &Utf16String,
         parameters: &[u16],
         body: &[u16],
-        muted_errors: bool,
-        function_data: Gc<SharedFunctionInstanceData>,
+        description: SharedFunctionDescription,
+        source_url: Option<Utf16String>,
     ) {
         if source_text.length_in_code_units() > Self::MAX_SOURCE_CODE_UNITS {
             return;
         }
+        description.payload.script.set_retains_compiled_functions(true);
         let mut entries = self.entries.borrow_mut();
         if entries.len() >= Self::MAX_ENTRIES {
             entries.pop_front();
@@ -376,21 +377,13 @@ impl DynamicFunctionCache {
             source_text: source_text.clone(),
             parameters: parameters.to_vec(),
             body: body.to_vec(),
-            muted_errors,
-            function_data,
+            description,
+            source_url,
         });
     }
 
     pub fn clear(&self) {
         self.entries.borrow_mut().clear();
-    }
-
-    pub(crate) fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // SAFETY: Nothing mutates the cache while GC traces roots.
-        let entries = unsafe { &*self.entries.as_ptr() };
-        for entry in entries {
-            visitor.visit(entry.function_data);
-        }
     }
 }
 
@@ -405,41 +398,40 @@ pub fn compile_dynamic_function(
     body_parse_string: &[u16],
     kind: FunctionKind,
 ) -> Result<Gc<SharedFunctionInstanceData>, ParserError> {
-    let muted_errors = vm.is_running_code_with_muted_errors();
-    if let Some(cached) =
+    let (description, source_url) = if let Some(cached) =
         vm.dynamic_function_cache()
-            .get(kind, source_text, parameters_string, body_parse_string, muted_errors)
+            .get(kind, source_text, parameters_string, body_parse_string)
     {
-        return Ok(cached);
-    }
-
-    let result = crate::compile::parse_dynamic_function(source_text, parameters_string, body_parse_string, kind);
-    let ParsedDynamicFunction {
-        description,
-        source_url,
-    } = match result {
-        Ok(function) => function,
-        Err(errors) => {
-            let error = errors.first().expect("a failed compilation reports an error");
-            return Err(ParserError {
-                message: error.message.clone(),
-                line: error.line,
-                column: error.column,
-            });
-        }
+        cached
+    } else {
+        let result = crate::compile::parse_dynamic_function(source_text, parameters_string, body_parse_string, kind);
+        let ParsedDynamicFunction {
+            description,
+            source_url,
+        } = match result {
+            Ok(function) => function,
+            Err(errors) => {
+                let error = errors.first().expect("a failed compilation reports an error");
+                return Err(ParserError {
+                    message: error.message.clone(),
+                    line: error.line,
+                    column: error.column,
+                });
+            }
+        };
+        vm.dynamic_function_cache().insert(
+            kind,
+            source_text,
+            parameters_string,
+            body_parse_string,
+            description.clone(),
+            source_url.clone(),
+        );
+        (description, source_url)
     };
 
     let source_code = SourceCode::create_for_dynamic_code(source_url, source_text);
-    source_code.set_has_muted_errors(muted_errors);
     let function_data = SharedFunctionInstanceData::create(vm, &description, false, Some(&source_code));
     function_data.set_source_text_owner(source_text.clone());
-    vm.dynamic_function_cache().insert(
-        kind,
-        source_text,
-        parameters_string,
-        body_parse_string,
-        muted_errors,
-        function_data,
-    );
     Ok(function_data)
 }

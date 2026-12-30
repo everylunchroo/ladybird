@@ -1539,7 +1539,6 @@ impl Vm {
         self.single_latin1_character_strings.trace(visitor);
         self.json_parse_cache.trace(visitor);
         self.json_stringify_cache.trace(visitor);
-        self.dynamic_function_cache.trace(visitor);
         self.cached_strings.trace(visitor);
         self.well_known_symbols.trace(visitor);
         self.interrupt_exception.trace(visitor);
