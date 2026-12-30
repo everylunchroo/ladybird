@@ -1237,8 +1237,27 @@ impl SubgridBlockSizeMemo {
 /// Content inline sizes measured for row-only subgrids during one run of an independent grid, shared by every
 /// subgrid context nested under it so nested `grid-template-rows: subgrid` layouts measure each key once instead of
 /// blowing up exponentially.
-type RowOnlySubgridContentInlineSizesMemo =
-    std::rc::Rc<std::cell::RefCell<HashMap<RowOnlySubgridContentInlineSizesKey, sizing_context::ContentSizes>>>;
+// NB: Column subgrids measured ahead on other threads share this memo too. No thread holds the lock while it measures.
+#[derive(Clone, Default)]
+struct RowOnlySubgridContentInlineSizesMemo(
+    std::sync::Arc<std::sync::Mutex<HashMap<RowOnlySubgridContentInlineSizesKey, sizing_context::ContentSizes>>>,
+);
+
+impl RowOnlySubgridContentInlineSizesMemo {
+    fn measurements(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<RowOnlySubgridContentInlineSizesKey, sizing_context::ContentSizes>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, key: &RowOnlySubgridContentInlineSizesKey) -> Option<sizing_context::ContentSizes> {
+        self.measurements().get(key).copied()
+    }
+
+    fn keep(&self, key: RowOnlySubgridContentInlineSizesKey, sizes: sizing_context::ContentSizes) {
+        self.measurements().insert(key, sizes);
+    }
+}
 
 pub(crate) struct GridFormattingContext<'pass> {
     run: FormattingContextRun<'pass>,
@@ -4478,7 +4497,7 @@ impl<'pass> GridFormattingContext<'pass> {
             column_lines: self.column_lines.clone(),
             row_lines: self.row_lines.clone(),
         };
-        if let Some(&sizes) = self.row_only_subgrid_content_inline_sizes_memo().borrow().get(&key) {
+        if let Some(sizes) = self.row_only_subgrid_content_inline_sizes_memo().get(&key) {
             return sizes;
         }
         let content_inline_size_under = |inline_size| {
@@ -4508,9 +4527,7 @@ impl<'pass> GridFormattingContext<'pass> {
                 .margin_box_contributions();
             sizes = sizes.largest_of(legend_sizes);
         }
-        self.row_only_subgrid_content_inline_sizes_memo()
-            .borrow_mut()
-            .insert(key, sizes);
+        self.row_only_subgrid_content_inline_sizes_memo().keep(key, sizes);
         sizes
     }
 

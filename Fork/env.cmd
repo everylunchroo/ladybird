@@ -42,7 +42,9 @@ if exist "%LADYBIRD_CMAKE_DIR%\cmake.exe" set "PATH=%LADYBIRD_CMAKE_DIR%;%PATH%"
 
 rem Clang 23 warns about set-but-unused globals, which upstream's Clang 22 CI does not see, and the build uses
 rem -Werror. CL is prepended to every clang-cl command line.
-if not defined CL set "CL=-Wno-error=unused-but-set-global"
+rem Upstream's ExtensionPlaces.cpp leaves Request::load_serial out of an initializer in clear_history(), which only
+rem zeroes a field that path never reads. Drop missing-field-initializers once upstream fills it in.
+if not defined CL set "CL=-Wno-error=unused-but-set-global -Wno-error=missing-field-initializers"
 
 rem Give sccache enough room for both C++ and Rust compilation artifacts.
 if not defined SCCACHE_CACHE_SIZE set "SCCACHE_CACHE_SIZE=20G"

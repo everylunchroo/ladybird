@@ -535,7 +535,8 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
 
     // Deduplicate identical in-flight stylesheet requests within the same document (including shadow roots)
     // so repeated `<link rel="stylesheet">` elements share one network fetch.
-    if is_stylesheet {
+    // NB: While the document loads, its requests share their responses already, see shared_responses.rs.
+    if is_stylesheet && el.document().is_completely_loaded() {
         let key = InFlightStylesheetKey {
             document_ptr: el.document().as_ptr() as usize,
             url: request.url().clone(),
