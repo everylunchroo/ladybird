@@ -48,6 +48,7 @@ public:
     virtual size_t pump(PumpMode) override;
     virtual void quit(int) override;
     virtual void wake() override;
+    virtual void enable_idle_heap_collection() override;
 
 private:
     // What other threads wake this event loop through, which they may do once the thread of the loop is gone.

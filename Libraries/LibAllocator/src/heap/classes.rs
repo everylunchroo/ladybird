@@ -20,11 +20,11 @@ pub(super) const COUNT: usize = PARTITIONS * CLASSES;
 //     with many threads tens of megabytes. Thread caches keep most requests
 //     away from the bins, and locks are cheap enough outside Windows for all
 //     threads to share one shard.
-pub(super) const BIN_SHARDS: usize = if cfg!(windows) { 8 } else { 1 };
+pub(super) const BIN_SHARDS: usize = 1;
 pub(super) const BINS: usize = BIN_SHARDS * COUNT;
 // Runs have no thread cache, so every request takes a lock. Threads that
 // compute styles in parallel wait for each other without shards here.
-pub(super) const RUN_SHARDS: usize = if cfg!(windows) { 8 } else { 4 };
+pub(super) const RUN_SHARDS: usize = 4;
 pub(super) const SHARDS: usize = if BIN_SHARDS > RUN_SHARDS {
     BIN_SHARDS
 } else {

@@ -332,7 +332,10 @@ EventLoopImplementationQt::EventLoopImplementationQt()
     VERIFY(m_event_dispatcher);
 }
 
-EventLoopImplementationQt::~EventLoopImplementationQt() = default;
+EventLoopImplementationQt::~EventLoopImplementationQt()
+{
+    delete m_idle_collect_timer;
+}
 
 int EventLoopImplementationQt::exec()
 {
@@ -402,6 +405,38 @@ void EventLoopImplementationQt::set_main_loop()
 
     auto& event_loop_manager = static_cast<EventLoopManagerQt&>(Core::EventLoopManager::the());
     event_loop_manager.set_main_loop_signal_notifiers({});
+
+    if (m_idle_collect_timer)
+        return;
+
+    // Collect freed heap pages once the main Qt loop has been idle for 2s, with zero timer wakeups while idle.
+    m_idle_collect_timer = new QTimer;
+    m_idle_collect_timer->setTimerType(Qt::CoarseTimer);
+    m_idle_collect_timer->setSingleShot(true);
+    m_idle_collect_timer->setInterval(2000);
+    m_needs_idle_collect = true;
+
+    QObject::connect(m_idle_collect_timer, &QTimer::timeout, m_idle_collect_timer, [this] {
+        m_needs_idle_collect = false;
+        m_just_collected = true;
+        if (!was_exit_requested())
+            ak_kmalloc_collect();
+    });
+
+    if (auto* dispatcher = QAbstractEventDispatcher::instance()) {
+        QObject::connect(dispatcher, &QAbstractEventDispatcher::awake, m_idle_collect_timer, [this] {
+            if (m_just_collected) {
+                m_just_collected = false;
+                return;
+            }
+            m_needs_idle_collect = true;
+        });
+        QObject::connect(dispatcher, &QAbstractEventDispatcher::aboutToBlock, m_idle_collect_timer, [this] {
+            m_just_collected = false;
+            if (m_needs_idle_collect && !m_idle_collect_timer->isActive())
+                m_idle_collect_timer->start();
+        });
+    }
 }
 
 static void qt_timer_fired(Core::EventReceiver& object, u64 timer_generation)

@@ -32,7 +32,9 @@ public:
     virtual int register_signal(int signal_number, Function<void(int)> handler) override;
     virtual void unregister_signal(int handler_id) override;
 
-    void wait_for_events(EventLoopImplementation::PumpMode);
+    bool wait_for_events(EventLoopImplementation::PumpMode);
+    void enable_idle_heap_collection_for_current_thread();
+    void maybe_collect_idle_heap(bool did_work);
 
     // To be called in a process that fork() made and that carries on without an exec(), on its one thread. The thread
     // may have an event loop, timers and notifiers from before the fork, and with them a wake pipe, which is still the
@@ -56,6 +58,7 @@ public:
     virtual void quit(int) override;
 
     virtual void wake() override;
+    virtual void enable_idle_heap_collection() override;
 
 private:
     // The write end of the wake pipe, copied by value so it remains valid even

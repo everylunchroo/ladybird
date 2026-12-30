@@ -81,6 +81,8 @@ fn bucket(units: u32) -> usize {
 //     Each discarded page costs a system call and a fault to reuse.
 const MAX_DIRTY: usize = if cfg!(target_os = "macos") {
     4 * 1024 * 1024
+} else if cfg!(windows) {
+    8 * 1024 * 1024
 } else {
     32 * 1024 * 1024
 };
@@ -653,6 +655,36 @@ impl Runs {
         }
     }
 
+    // SAFETY: The caller holds the region's lock, self.end != 0, and nothing
+    // past floor is in use.
+    unsafe fn reclaim_tail(&mut self, r: &Region, floor: u32) {
+        // No live run follows the tail. Include the last touched
+        // page even when the previous end was partway through it.
+        let from = ((floor as usize - 1) * UNIT).next_multiple_of(r.page);
+        let end = ((self.high as usize - 1) * UNIT).next_multiple_of(r.page);
+        let keep = if os::DECOMMITS {
+            ((floor as usize - 1) * UNIT)
+                .next_multiple_of(os::FIRST_GRANULE)
+                .min(self.dumped)
+        } else {
+            end
+        };
+        // SAFETY: The caller keeps the contract.
+        unsafe {
+            if let Some(returned) = r.discard(floor, end.min(keep)) {
+                self.returned += returned;
+                if !os::DECOMMITS || self.committed <= keep {
+                    self.high = floor;
+                } else if r.state.decommit(r.data.add(keep), self.committed - keep) != 0 {
+                    self.returned += end.saturating_sub(keep.max(from)) as u64;
+                    self.dumped = keep;
+                    self.committed = keep;
+                    self.high = floor.min((keep / UNIT + 1) as u32).max(self.end);
+                }
+            }
+        }
+    }
+
     // Start a new epoch if the current one is over, and return the pages of
     // the holes and of the tail that did not change during all of it.
     fn age(&mut self, r: &Region, now: usize) {
@@ -665,12 +697,8 @@ impl Runs {
         self.recent_end = self.end;
         // SAFETY: As in collect. Nothing past the end is in use.
         unsafe {
-            if !os::DECOMMITS && recent < self.high {
-                let end = ((self.high as usize - 1) * UNIT).next_multiple_of(r.page);
-                if let Some(returned) = r.discard(recent, end) {
-                    self.returned += returned;
-                    self.high = recent;
-                }
+            if self.end != 0 && recent < self.high {
+                self.reclaim_tail(r, recent);
             }
             self.discard_holes(r, 2);
         }
@@ -722,27 +750,7 @@ impl Runs {
         // SAFETY: The unassigned tail and listed free runs are disjoint
         // from all live allocations. The lock prevents reuse during advice.
         unsafe {
-            // No live run follows the tail. Include the last touched
-            // page even when the previous end was partway through it.
-            let end = ((self.high as usize - 1) * UNIT).next_multiple_of(r.page);
-            let keep = if os::DECOMMITS {
-                ((self.end as usize - 1) * UNIT)
-                    .next_multiple_of(os::FIRST_GRANULE)
-                    .min(self.dumped)
-            } else {
-                end
-            };
-            if let Some(returned) = r.discard(self.end, end.min(keep)) {
-                self.returned += returned;
-                if !os::DECOMMITS || self.committed <= keep {
-                    self.high = self.end;
-                } else if r.state.decommit(r.data.add(keep), self.committed - keep) != 0 {
-                    self.returned += end.saturating_sub(keep) as u64;
-                    self.dumped = keep;
-                    self.committed = keep;
-                    self.high = self.end;
-                }
-            }
+            self.reclaim_tail(r, self.end);
             if self.dirty == 0 {
                 return;
             }
@@ -911,14 +919,10 @@ mod tests {
                 assert!(!p.is_null());
                 p
             });
-            // Only a sweep returns the tail where it can be decommitted.
-            let ages_tail = !os::DECOMMITS;
             // SAFETY: Each run is live and freed once.
             unsafe {
                 runs.free(r, hole);
-                if ages_tail {
-                    runs.free(r, tail);
-                }
+                runs.free(r, tail);
             }
             let cached = runs.cached_units();
             runs.age(r, 1000);
@@ -929,9 +933,89 @@ mod tests {
             unsafe { runs.free(r, reused) };
             runs.age(r, 1000 + EPOCH_MS);
             assert_eq!(runs.cached_units() as usize * UNIT, SIZE);
-            assert_eq!(runs.returned, SIZE as u64 * if ages_tail { 2 } else { 1 });
+            assert_eq!(runs.returned, SIZE as u64 * 2);
             runs.age(r, 1000 + 2 * EPOCH_MS);
             assert_eq!(runs.cached_units(), 0);
+        });
+    }
+
+    #[test]
+    fn tail_aging_respects_first_granule_and_gone_holes() {
+        let heap = crate::Allocator::new();
+        let state = heap.state().unwrap();
+        state.runs(0, |runs, r| {
+            let page = r.page;
+            let keep = runs.allocate(r, page, 8);
+            let small_tail = runs.allocate(r, 4 * page, 8);
+            assert!(!keep.is_null() && !small_tail.is_null());
+            // SAFETY: Both allocations are live and disjoint.
+            unsafe {
+                keep.write_bytes(0x5a, page);
+                runs.free(r, small_tail);
+            }
+            runs.age(r, 1000);
+            runs.age(r, 1000 + EPOCH_MS);
+            assert_eq!(runs.cached_units(), 0);
+            assert_eq!(runs.returned, (4 * page) as u64);
+            if os::DECOMMITS {
+                assert_eq!(runs.committed, os::FIRST_GRANULE);
+                assert_eq!(runs.dumped, os::FIRST_GRANULE);
+            }
+
+            let large_tail = runs.allocate(r, 128 * 1024, 8);
+            assert!(!large_tail.is_null());
+            // SAFETY: large_tail is live.
+            unsafe {
+                large_tail.write_bytes(0x3c, 128 * 1024);
+                runs.free(r, large_tail);
+            }
+            runs.age(r, 1000 + 2 * EPOCH_MS);
+            runs.age(r, 1000 + 3 * EPOCH_MS);
+            assert_eq!(runs.cached_units(), 0);
+            assert_eq!(runs.returned, (4 * page + 128 * 1024) as u64);
+            if os::DECOMMITS {
+                assert_eq!(runs.committed, os::FIRST_GRANULE);
+                assert_eq!(runs.dumped, os::FIRST_GRANULE);
+            }
+            // SAFETY: keep remained live across both tail reclaims.
+            unsafe {
+                assert_eq!(keep.read_volatile(), 0x5a);
+                runs.free(r, keep);
+            }
+            runs.age(r, 1000 + 4 * EPOCH_MS);
+            runs.age(r, 1000 + 5 * EPOCH_MS);
+            assert_eq!(runs.cached_units(), 0);
+            if os::DECOMMITS {
+                assert_eq!((runs.dumped, runs.committed), (0, 0));
+            }
+
+            // A gone hole merged into the tail can lower dumped below recent_end.
+            let a = runs.allocate(r, 128 * 1024, 8);
+            let b = runs.allocate(r, 64 * 1024, 8);
+            let c = runs.allocate(r, 64 * 1024, 8);
+            let d = runs.allocate(r, 64 * 1024, 8);
+            assert!(!a.is_null() && !b.is_null() && !c.is_null() && !d.is_null());
+            // SAFETY: All four allocations are live and freed once.
+            unsafe {
+                runs.free(r, a);
+                runs.age(r, 1000 + 6 * EPOCH_MS);
+                runs.age(r, 1000 + 7 * EPOCH_MS);
+                runs.age(r, 1000 + 8 * EPOCH_MS);
+                runs.free(r, d);
+                runs.age(r, 1000 + 9 * EPOCH_MS);
+                runs.free(r, c);
+                runs.free(r, b);
+                runs.age(r, 1000 + 10 * EPOCH_MS);
+                if os::DECOMMITS {
+                    assert_eq!((runs.dumped, runs.committed, runs.high), (0, 0, 1));
+                }
+                let retry = runs.allocate(r, 128 * 1024, 8);
+                assert!(!retry.is_null());
+                retry.write_bytes(0x7e, 128 * 1024);
+                runs.free(r, retry);
+            }
+            runs.collect(r);
+            assert_eq!((runs.live, runs.cached_units()), (0, 0));
         });
     }
 

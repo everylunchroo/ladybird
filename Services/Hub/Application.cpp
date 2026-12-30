@@ -34,6 +34,13 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
     m_ui_arguments.add_options(args_parser);
 }
 
+Core::EventLoop& Application::create_platform_event_loop()
+{
+    auto& event_loop = WebView::Application::create_platform_event_loop();
+    Core::EventLoop::enable_idle_heap_collection();
+    return event_loop;
+}
+
 Hub::UIInfo const* Application::ui_info() const
 {
     if (!m_ui_info.has_value() && !m_ui_arguments.encoded_info.is_empty()) {

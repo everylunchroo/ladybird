@@ -66,6 +66,7 @@ public:
     virtual bool was_exit_requested() const;
 
     virtual void deferred_invoke(Function<void()>&&);
+    virtual void enable_idle_heap_collection() { }
 
 protected:
     EventLoopImplementation();

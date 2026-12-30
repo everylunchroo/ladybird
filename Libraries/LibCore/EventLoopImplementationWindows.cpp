@@ -326,6 +326,9 @@ struct ThreadData {
     // The deadline the master timer is currently armed for, to skip redundant SetWaitableTimer calls.
     Optional<MonotonicTime> armed_deadline;
     NonnullOwnPtr<EventLoopMasterTimer> master_timer;
+
+    bool idle_heap_collection_enabled { false };
+    Optional<MonotonicTime> idle_heap_collection_deadline;
 };
 
 static thread_local ThreadData* s_thread_data;
@@ -674,17 +677,29 @@ static bool has_due_timer(ThreadData& thread_data)
     return earliest.has_value() && *earliest <= MonotonicTime::now();
 }
 
-static void fire_due_timers(ThreadData& thread_data)
+static size_t fire_due_timers(ThreadData& thread_data)
 {
     if (!thread_data.timeouts.next_timer_expiration().has_value())
-        return;
+        return 0;
 
     // TimeoutSet fires due timers in registration order for equal deadlines. (This cannot rely on kernel wakeup order:
     // simultaneously signaled wait completion packets are delivered in LIFO order.)
     auto now = MonotonicTime::now();
-    thread_data.timeouts.fire_expired(now);
+    auto fired = thread_data.timeouts.fire_expired(now);
     // Zero-interval reloads are rescheduled relative to defer them to the next pump.
     thread_data.timeouts.absolutize_relative_timeouts(now);
+    return fired;
+}
+
+static constexpr auto idle_heap_collection_interval = AK::Duration::from_seconds(2);
+
+void EventLoopImplementationWindows::enable_idle_heap_collection()
+{
+    auto* thread_data = ThreadData::the();
+    if (!thread_data || thread_data->idle_heap_collection_enabled)
+        return;
+    thread_data->idle_heap_collection_enabled = true;
+    thread_data->idle_heap_collection_deadline = MonotonicTime::now() + idle_heap_collection_interval;
 }
 
 size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
@@ -708,6 +723,16 @@ size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
     if (!has_pending_events && pump_mode == PumpMode::WaitForEvents && !has_due_timer(*thread_data)) {
         arm_master_timer(*thread_data);
         timeout = INFINITE;
+        if (thread_data->idle_heap_collection_deadline.has_value()) {
+            auto now = MonotonicTime::now();
+            if (now >= *thread_data->idle_heap_collection_deadline) {
+                thread_data->idle_heap_collection_deadline = {};
+                ak_kmalloc_collect();
+            } else {
+                auto remaining_ms = AK::max<i64>((*thread_data->idle_heap_collection_deadline - now).to_ceiled_milliseconds(), 1);
+                timeout = static_cast<DWORD>(AK::min<i64>(remaining_ms, static_cast<i64>(INFINITE - 1)));
+            }
+        }
     }
 
     start_socket_poll(*thread_data, timeout != 0);
@@ -732,9 +757,21 @@ size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
     }
 
     finish_socket_poll(*thread_data, event_queue);
-    fire_due_timers(*thread_data);
+    auto fired_timers = fire_due_timers(*thread_data);
 
-    return event_queue.process();
+    auto processed = event_queue.process();
+
+    if (thread_data->idle_heap_collection_enabled) {
+        bool did_work = entries_removed != 0 || fired_timers != 0 || processed != 0;
+        if (thread_data->idle_heap_collection_deadline.has_value() && MonotonicTime::now() >= *thread_data->idle_heap_collection_deadline) {
+            thread_data->idle_heap_collection_deadline = {};
+            ak_kmalloc_collect();
+        } else if (did_work && !thread_data->idle_heap_collection_deadline.has_value()) {
+            thread_data->idle_heap_collection_deadline = MonotonicTime::now() + idle_heap_collection_interval;
+        }
+    }
+
+    return processed;
 }
 
 void EventLoopImplementationWindows::quit(int code)

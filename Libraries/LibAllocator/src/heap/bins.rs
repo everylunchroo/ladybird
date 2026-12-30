@@ -745,7 +745,11 @@ impl Bin {
     // gives up its oldest.
     fn decay(&mut self, r: &Region, now: usize) {
         const DECAY_MS: usize = 100;
-        const MAX_DIRTY_SLABS: usize = 256 * 1024 * 1024 / SLAB_SIZE;
+        const MAX_DIRTY_SLABS: usize = if cfg!(windows) {
+            32 * 1024 * 1024 / SLAB_SIZE
+        } else {
+            256 * 1024 * 1024 / SLAB_SIZE
+        };
         // NB: A page discarded on macOS can stay resident until the kernel
         //     needs it, so reusing it costs only a system call. Keep fewer
         //     empty slabs there.

@@ -17,6 +17,7 @@ class QAbstractEventDispatcher;
 class QEvent;
 class QEventLoop;
 class QSocketNotifier;
+class QTimer;
 #if defined(AK_OS_WINDOWS)
 class QWinEventNotifier;
 #endif
@@ -89,7 +90,10 @@ private:
 
     NonnullOwnPtr<QEventLoop> m_event_loop;
     QAbstractEventDispatcher* m_event_dispatcher { nullptr };
+    QTimer* m_idle_collect_timer { nullptr };
     bool m_main_loop { false };
+    bool m_needs_idle_collect { false };
+    bool m_just_collected { false };
 };
 
 }

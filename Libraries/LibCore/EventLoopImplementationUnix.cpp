@@ -162,6 +162,9 @@ struct ThreadData {
     bool wake_pipe_is_signal_target { false };
 
     AK::ThreadID thread_id;
+
+    bool idle_heap_collection_enabled { false };
+    Optional<MonotonicTime> idle_heap_collection_deadline;
 };
 
 static void destroy_thread_data(void* value)
@@ -184,8 +187,16 @@ EventLoopImplementationUnix::~EventLoopImplementationUnix() = default;
 size_t EventLoopImplementationUnix::pump(PumpMode mode)
 {
     ScopedAutoreleasePool autorelease_pool;
-    static_cast<EventLoopManagerUnix&>(EventLoopManager::the()).wait_for_events(mode);
-    return ThreadEventQueue::current().process();
+    auto& manager = static_cast<EventLoopManagerUnix&>(EventLoopManager::the());
+    bool had_events = manager.wait_for_events(mode);
+    auto processed = ThreadEventQueue::current().process();
+    manager.maybe_collect_idle_heap(had_events || processed != 0);
+    return processed;
+}
+
+void EventLoopImplementationUnix::enable_idle_heap_collection()
+{
+    static_cast<EventLoopManagerUnix&>(EventLoopManager::the()).enable_idle_heap_collection_for_current_thread();
 }
 
 void EventLoopImplementationUnix::quit(int code)
@@ -226,7 +237,31 @@ static ErrorOr<int> wait_for_file_descriptors(Span<pollfd> poll_fds, Optional<AK
 #endif
 }
 
-void EventLoopManagerUnix::wait_for_events(EventLoopImplementation::PumpMode mode)
+static constexpr auto idle_heap_collection_interval = AK::Duration::from_seconds(2);
+
+void EventLoopManagerUnix::enable_idle_heap_collection_for_current_thread()
+{
+    auto& thread_data = ThreadData::the();
+    if (thread_data.idle_heap_collection_enabled)
+        return;
+    thread_data.idle_heap_collection_enabled = true;
+    thread_data.idle_heap_collection_deadline = MonotonicTime::now() + idle_heap_collection_interval;
+}
+
+void EventLoopManagerUnix::maybe_collect_idle_heap(bool did_work)
+{
+    auto& thread_data = ThreadData::the();
+    if (!thread_data.idle_heap_collection_enabled)
+        return;
+    if (thread_data.idle_heap_collection_deadline.has_value() && MonotonicTime::now() >= *thread_data.idle_heap_collection_deadline) {
+        thread_data.idle_heap_collection_deadline = {};
+        ak_kmalloc_collect();
+    } else if (did_work && !thread_data.idle_heap_collection_deadline.has_value()) {
+        thread_data.idle_heap_collection_deadline = MonotonicTime::now() + idle_heap_collection_interval;
+    }
+}
+
+bool EventLoopManagerUnix::wait_for_events(EventLoopImplementation::PumpMode mode)
 {
     auto& thread_data = ThreadData::the();
     MutexLocker locker(thread_data.mutex);
@@ -242,6 +277,10 @@ void EventLoopManagerUnix::wait_for_events(EventLoopImplementation::PumpMode mod
     bool should_wait_forever = false;
     if (mode == EventLoopImplementation::PumpMode::WaitForEvents && !has_pending_events) {
         auto next_timer_expiration = thread_data.timeouts.next_timer_expiration();
+        if (thread_data.idle_heap_collection_deadline.has_value()) {
+            if (!next_timer_expiration.has_value() || *thread_data.idle_heap_collection_deadline < *next_timer_expiration)
+                next_timer_expiration = thread_data.idle_heap_collection_deadline;
+        }
         if (next_timer_expiration.has_value()) {
             timeout = next_timer_expiration.value() - time_at_iteration_start;
             if (timeout.is_negative())
@@ -315,7 +354,8 @@ try_select_again:
     }
 
     // Handle expired timers.
-    thread_data.timeouts.fire_expired(time_after_poll);
+    auto fired_timers = thread_data.timeouts.fire_expired(time_after_poll);
+    return error_or_marked_fd_count.value() != 0 || fired_timers != 0;
 }
 
 class SignalHandlers : public RefCounted<SignalHandlers> {

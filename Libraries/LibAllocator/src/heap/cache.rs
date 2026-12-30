@@ -256,7 +256,7 @@ impl Cache {
 // Larger stacks take fewer locks, but keep more free memory per thread.
 // Every size class has room for a refill and at least one free.
 const MAX_REFILL: usize = 64;
-const MAX_BYTES: usize = if cfg!(windows) { 8192 } else { 4096 };
+const MAX_BYTES: usize = 4096;
 const OFFSETS: [u16; classes::COUNT + 1] = {
     let mut offsets = [0; classes::COUNT + 1];
     let mut i = 0;

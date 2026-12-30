@@ -97,6 +97,7 @@ public:
     static bool is_running();
     static EventLoop& current();
     static NonnullRefPtr<WeakEventLoopReference> current_weak();
+    static void enable_idle_heap_collection();
 
     EventLoopImplementation& impl() { return *m_impl; }
 

@@ -67,6 +67,11 @@ NonnullRefPtr<WeakEventLoopReference> EventLoop::current_weak()
     return *event_loop.m_weak;
 }
 
+void EventLoop::enable_idle_heap_collection()
+{
+    current().m_impl->enable_idle_heap_collection();
+}
+
 void EventLoop::quit(int code)
 {
     m_impl->quit(code);

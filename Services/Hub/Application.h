@@ -64,6 +64,7 @@ private:
 
     // ^WebView::Application
     virtual void create_platform_arguments(Core::ArgsParser&) override;
+    virtual Core::EventLoop& create_platform_event_loop() override;
     virtual Optional<WebView::ViewImplementation&> active_web_view() const override;
     virtual bool ui_places_tabs_in_windows() const override;
     virtual Optional<WebView::ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, WebView::ViewImplementation const* related_view = nullptr, MayBePrivate = MayBePrivate::Yes) const override;
