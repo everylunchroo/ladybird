@@ -103,6 +103,7 @@ public:
     // Returns the URLs of the entries that it removed.
     ErrorOr<Vector<String>> remove_entries_for_same_site(URL::URL const&);
     bool remove_entries_accessed_since(UnixDateTime since);
+    void checkpoint_and_close();
 
 private:
     struct Statements {
@@ -155,6 +156,7 @@ private:
         virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) = 0;
         virtual ErrorOr<Vector<String>> remove_entries_for_same_site(StringView site_key) = 0;
         virtual bool remove_entries_accessed_since(UnixDateTime since) = 0;
+        virtual void checkpoint() { }
     };
 
     class TransientStorage : public StorageImpl {
@@ -219,6 +221,7 @@ private:
         virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) override;
         virtual ErrorOr<Vector<String>> remove_entries_for_same_site(StringView site_key) override;
         virtual bool remove_entries_accessed_since(UnixDateTime since) override;
+        virtual void checkpoint() override;
 
     private:
         ErrorOr<Optional<HistoryEntry>> read_entry(String const& url, bool with_favicon);

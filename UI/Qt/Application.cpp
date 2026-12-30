@@ -5,7 +5,9 @@
  */
 
 #include <AK/AllOf.h>
+#include <AK/Array.h>
 #include <AK/Hex.h>
+#include <AK/Random.h>
 #include <AK/TemporaryChange.h>
 #include <AK/Utf8View.h>
 #include <Hub/LaunchArguments.h>
@@ -140,6 +142,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileOpenEvent>
+#include <QFileSystemWatcher>
 #include <QFont>
 #include <QFontDatabase>
 #include <QKeyEvent>
@@ -559,8 +562,16 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
     if (auto executable = Core::System::current_executable_path(); !executable.is_error()) {
         application->m_restart_command.executable = executable.release_value();
         // FIXME: Should we omit --new-window --private and its URLs so restarting doesn't reopen private windows?
-        for (auto argument : arguments.strings.slice(1))
+        for (size_t i = 1; i < arguments.strings.size(); ++i) {
+            auto argument = arguments.strings[i];
+            if (argument.starts_with("--live-update-takeover="sv))
+                continue;
+            if (argument == "--live-update-takeover"sv) {
+                ++i;
+                continue;
+            }
             application->m_restart_command.arguments.append(argument);
+        }
     }
 
     WebView::platform_init(move(ladybird_binary_path));
@@ -1068,6 +1079,13 @@ Application::~Application()
         m_application_menu_owner = nullptr;
         // NB: The loader's timers need the QApplication too.
         m_background_tab_loader = nullptr;
+#if defined(AK_OS_WINDOWS)
+        delete m_staged_update_watcher.data();
+#endif
+        if (m_live_update_spawn_fallback_timer) {
+            m_live_update_spawn_fallback_timer->stop();
+            delete m_live_update_spawn_fallback_timer.data();
+        }
         // A signal can end the event loop while a save dialog is still open.
         if (m_hub_connection)
             m_hub_connection->release_download_path_quit_lock();
@@ -1075,8 +1093,12 @@ Application::~Application()
 
         // Messages that arrived while quitting hold on to the connection until an event loop handles them, which none
         // does anymore. Closing it lets the Hub end now, which a restart waits for.
-        if (m_hub_connection)
-            m_hub_connection->transport().close();
+        if (m_hub_connection) {
+            if (m_restart == Restart::ByLiveUpdateHandoff)
+                m_hub_connection->transport().close_after_sending_all_pending_messages();
+            else
+                m_hub_connection->transport().close();
+        }
         m_hub_connection = nullptr;
         s_the = nullptr;
     };
@@ -1219,6 +1241,8 @@ void Application::initialize_platform_actions(PageOptions const& options)
     };
 #elif defined(AK_OS_LINUX)
     watch_for_replaced_installation();
+#elif defined(AK_OS_WINDOWS)
+    watch_for_staged_windows_update();
 #endif
 
     m_bookmarks = make<Bookmarks>(*m_bookmark_store);
@@ -3261,6 +3285,95 @@ void Application::watch_for_replaced_installation()
     Core::deferred_invoke(move(notice_replacement));
 }
 
+#elif defined(AK_OS_WINDOWS)
+static Optional<String> read_trimmed_version_file(QString const& path)
+{
+    QFile file(path);
+    if (!file.exists() || !file.open(QIODevice::ReadOnly))
+        return {};
+    auto raw = file.read(4096).trimmed();
+    if (raw.isEmpty())
+        return {};
+    return ak_string_from_qstring(QString::fromUtf8(raw));
+}
+
+void Application::watch_for_staged_windows_update()
+{
+    if (m_restart_command.executable.is_empty() || !m_application)
+        return;
+
+    QDir exe_dir = QFileInfo(qstring_from_ak_string(m_restart_command.executable)).dir();
+    QDir parent_dir = exe_dir;
+    QDir install_root = exe_dir;
+    bool in_bin = exe_dir.dirName().compare(QStringLiteral("bin"), Qt::CaseInsensitive) == 0;
+    if (in_bin && parent_dir.cdUp()) {
+        if (parent_dir.dirName().compare(QStringLiteral("current"), Qt::CaseInsensitive) == 0) {
+            install_root = parent_dir;
+            if (!install_root.cdUp())
+                install_root = parent_dir;
+        } else {
+            install_root = parent_dir;
+        }
+    }
+
+    auto read_running_version = [&]() -> Optional<String> {
+        Vector<QString> candidates;
+        if (in_bin)
+            candidates.append(parent_dir.filePath(QStringLiteral("version.txt")));
+        candidates.append(exe_dir.filePath(QStringLiteral("version.txt")));
+        candidates.append(install_root.filePath(QStringLiteral("version.txt")));
+        for (auto const& candidate : candidates) {
+            if (auto version = read_trimmed_version_file(candidate); version.has_value())
+                return version;
+        }
+        return {};
+    };
+
+    m_running_install_version = read_running_version();
+    auto staged_version_path = install_root.filePath(QStringLiteral("staged-version.txt"));
+    auto current_exe_candidate = install_root.filePath(QStringLiteral("current/bin/ladybird.exe"));
+    m_initial_staged_version = read_trimmed_version_file(staged_version_path);
+
+    m_staged_update_watcher = new QFileSystemWatcher(m_application.ptr());
+    m_staged_update_watcher->addPath(install_root.absolutePath());
+    if (QFile::exists(staged_version_path))
+        m_staged_update_watcher->addPath(staged_version_path);
+
+    auto check_staged_update = [this, staged_version_path, current_exe_candidate] {
+        if (m_staged_update_watcher && QFile::exists(staged_version_path) && !m_staged_update_watcher->files().contains(staged_version_path))
+            m_staged_update_watcher->addPath(staged_version_path);
+
+        auto staged = read_trimmed_version_file(staged_version_path);
+        if (!staged.has_value() || staged->is_empty())
+            return;
+        if (m_running_install_version.has_value()) {
+            if (*staged == *m_running_install_version)
+                return;
+        } else if (m_initial_staged_version.has_value() && *staged == *m_initial_staged_version) {
+            return;
+        }
+        if (m_last_offered_staged_version.has_value() && *staged == *m_last_offered_staged_version)
+            return;
+
+        m_last_offered_staged_version = *staged;
+        m_installation_replaced = true;
+        if (QFile::exists(current_exe_candidate))
+            m_live_update_target_executable = ak_byte_string_from_qstring(QDir::toNativeSeparators(current_exe_candidate));
+        offer_restart_after_update(WebView::UpdateCheckTrigger::Automatic);
+    };
+
+    QObject::connect(m_staged_update_watcher.data(), &QFileSystemWatcher::directoryChanged, m_application.ptr(), [check_staged_update](QString const&) {
+        check_staged_update();
+    });
+    QObject::connect(m_staged_update_watcher.data(), &QFileSystemWatcher::fileChanged, m_application.ptr(), [check_staged_update](QString const&) {
+        check_staged_update();
+    });
+
+    // An update staged before startup is offered once Ladybird has opened its windows.
+    QTimer::singleShot(0, m_application.ptr(), [check_staged_update] {
+        check_staged_update();
+    });
+}
 #endif
 
 void Application::offer_restart_after_update(WebView::UpdateCheckTrigger trigger)
@@ -3303,6 +3416,8 @@ Optional<QString> Application::update_button_label() const
             return "Starting update…";
         return "Restart to update";
     case UpdateOffer::Kind::RestartAfterUpdate:
+        if (m_live_update_prewarm_in_progress || m_live_update_handoff_in_progress)
+            return "Restarting…";
         return "Restart to update";
     }
     VERIFY_NOT_REACHED();
@@ -3397,17 +3512,143 @@ void Application::show_update_popover(BrowserWindow& window)
 #endif
 }
 
+bool Application::spawn_prewarmed_live_update()
+{
+    auto executable = m_live_update_target_executable.value_or(m_restart_command.executable);
+    if (executable.is_empty())
+        return false;
+
+    Array<u8, 16> token_bytes {};
+    fill_with_random(token_bytes);
+    auto token = encode_hex(token_bytes.span());
+
+    Vector<ByteString> arguments = m_restart_command.arguments;
+    Vector<StringView> argument_views;
+    argument_views.ensure_capacity(arguments.size());
+    for (auto const& arg : arguments)
+        argument_views.unchecked_append(arg.view());
+    auto options_end = Hub::LaunchArguments::inspect(argument_views).options_end;
+    arguments.insert(options_end, ByteString::formatted("--live-update-takeover={}", token));
+
+    auto spawned = Core::Process::spawn({
+        .executable = executable,
+        .arguments = arguments,
+    });
+    if (spawned.is_error()) {
+        warnln("Unable to pre-warm live update process '{}': {}", executable, spawned.error());
+        return false;
+    }
+
+    m_live_update_prewarm_in_progress = true;
+    update_update_buttons();
+
+    // Fall back to a conventional restart if the pre-warmed process fails to request takeover in time.
+    if (m_application) {
+        if (m_live_update_spawn_fallback_timer) {
+            m_live_update_spawn_fallback_timer->stop();
+            m_live_update_spawn_fallback_timer->deleteLater();
+        }
+        auto* fallback_timer = new QTimer(m_application.ptr());
+        fallback_timer->setSingleShot(true);
+        m_live_update_spawn_fallback_timer = fallback_timer;
+        QObject::connect(fallback_timer, &QTimer::timeout, m_application.ptr(), [this] {
+            if (!m_live_update_prewarm_in_progress || m_live_update_handoff_in_progress)
+                return;
+            m_live_update_prewarm_in_progress = false;
+            update_update_buttons();
+            m_restart = Restart::ByLadybird;
+            quit();
+        });
+        fallback_timer->start(8'000);
+    }
+    return true;
+}
+
+void Application::begin_live_update_handoff(ByteString new_executable, ByteString handoff_event_name)
+{
+    (void)new_executable;
+    if (m_live_update_handoff_in_progress || m_quit_is_finishing)
+        return;
+
+    m_live_update_handoff_in_progress = true;
+    m_live_update_prewarm_in_progress = false;
+    if (m_live_update_spawn_fallback_timer)
+        m_live_update_spawn_fallback_timer->stop();
+    m_live_update_handoff_event_name = move(handoff_event_name);
+    m_restart = Restart::ByLiveUpdateHandoff;
+    update_update_buttons();
+
+    if (m_session_store && m_session_store->is_persistent() && !m_data_directory.is_empty()) {
+        LiveSessionState::capture_all_windows_async(m_data_directory, true, false, [this] {
+            complete_live_update_handoff();
+        });
+        return;
+    }
+
+    complete_live_update_handoff();
+}
+
+void Application::complete_live_update_handoff()
+{
+    if (m_quit_is_finishing)
+        return;
+    m_quit_is_finishing = true;
+
+    RemoteDownloads::the().pause_active_downloads();
+
+    // Hide all top-level windows immediately so the cutover to the pre-warmed process is visually crisp.
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (widget && widget->isVisible())
+            widget->hide();
+    }
+
+    if (m_session_store) {
+        m_session_store->application_quitting();
+        m_session_store->flush_dirty_state();
+        m_session_store->mark_clean_exit(SessionStore::AfterExit::Restart);
+        m_session_store->checkpoint_and_close();
+    }
+
+    if (m_autocomplete_service)
+        m_autocomplete_service->stop();
+    if (m_history_store)
+        m_history_store->checkpoint_and_close();
+    if (m_favicon_store)
+        m_favicon_store->checkpoint_and_close();
+
+    if (auto* hub = HubConnection::the_if_connected()) {
+        hub->set_releasing_for_handoff();
+        if (m_live_update_handoff_event_name.has_value())
+            hub->async_release_profile_for_handoff(*m_live_update_handoff_event_name);
+        hub->transport().close_after_sending_all_pending_messages();
+    }
+
+    QApplication::quit();
+}
+
 void Application::restart()
 {
+    if (m_live_update_prewarm_in_progress || m_live_update_handoff_in_progress)
+        return;
+
+    if (m_update_offer.has_value()
+        && m_update_offer->kind == UpdateOffer::Kind::RestartAfterUpdate
+        && (!m_restart_command.executable.is_empty() || m_live_update_target_executable.has_value())) {
+        if (spawn_prewarmed_live_update())
+            return;
+    }
+
     m_restart = Restart::ByLadybird;
     quit();
 }
 
 Optional<Application::RestartCommand> Application::take_restart_command()
 {
-    if (m_restart == Restart::None || (m_restart == Restart::ByLadybird && m_restart_command.executable.is_empty()))
+    if (m_restart == Restart::None || m_restart == Restart::ByLiveUpdateHandoff || (m_restart == Restart::ByLadybird && m_restart_command.executable.is_empty()))
         return {};
     auto command = move(m_restart_command);
+    if (m_live_update_target_executable.has_value())
+        command.executable = *m_live_update_target_executable;
     command.relaunched_by_updater = first_is_one_of(m_restart, Restart::ByUpdater, Restart::ByInstaller);
     if (command.installer.has_value() && command.installer->executable_to_start.has_value()) {
         command.executable = command.installer->executable_to_start.release_value();

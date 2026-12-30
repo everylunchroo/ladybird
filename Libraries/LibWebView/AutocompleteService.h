@@ -55,6 +55,7 @@ public:
     // on the main thread, or with no value when this service has no connection to the history database.
     using OnHistorySearchComplete = Function<void(Optional<ErrorOr<Vector<HistoryEntry>>>)>;
     void search_history(ExtensionHistorySearch, OnHistorySearchComplete on_complete);
+    void stop();
 
 private:
     struct Client final : public RefCounted<Client> {
@@ -105,6 +106,7 @@ private:
     Optional<ClientID> m_running_query_client_id;
     Database::Database* m_interruptible_database { nullptr };
     bool m_stopping { false };
+    bool m_stopped { false };
     NonnullRefPtr<Threading::Thread> m_worker;
 };
 

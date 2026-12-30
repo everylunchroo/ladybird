@@ -259,11 +259,78 @@ static Optional<pid_t> read_pid_file(StringView pid_path)
     return StringView { contents.value() }.to_number<pid_t>();
 }
 
-ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, [[maybe_unused]] StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before)
+ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, [[maybe_unused]] StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before, Optional<ByteString> const& live_update_takeover_token)
 {
     static constexpr auto process_name = "Ladybird"sv;
 
     auto startup_lock_path = LexicalPath::join(runtime_directory, "startup.lock"sv).string();
+    auto [socket_path, pid_path] = TRY(Process::paths_for_process(process_name, runtime_directory));
+    auto ui_pid_path = ByteString::formatted("{}.ui", pid_path);
+
+    // Pre-warmed live-update takeover: create the readiness event and ask the running Hub to hand over the profile
+    // BEFORE taking startup.lock so the old Hub can hold startup.lock while unlinking its socket and PID files.
+    if (live_update_takeover_token.has_value() && !live_update_takeover_token->is_empty()) {
+        auto handoff_event_name = ByteString::formatted("Local\\LadybirdHandoffReady-{}", *live_update_takeover_token);
+        auto current_executable = Core::System::current_executable_path().value_or(ByteString {});
+
+#if defined(AK_OS_WINDOWS)
+        HANDLE handoff_event = nullptr;
+        if (auto wide_name = to_wide_string(handoff_event_name); !wide_name.is_error())
+            handoff_event = CreateEventW(nullptr, TRUE, FALSE, wide_name.value().data());
+        ScopeGuard close_handoff_event = [&] {
+            if (handoff_event)
+                CloseHandle(handoff_event);
+        };
+#endif
+
+        auto existing_pid = read_pid_file(pid_path);
+        if (existing_pid.has_value() && *existing_pid != Core::System::getpid()) {
+#if defined(AK_OS_WINDOWS)
+            HANDLE old_hub_process = OpenProcess(SYNCHRONIZE, FALSE, *existing_pid);
+            ScopeGuard close_old_hub_process = [&] {
+                if (old_hub_process)
+                    CloseHandle(old_hub_process);
+            };
+#endif
+
+#if defined(AK_OS_MACOS)
+            auto takeover_or_error = request_live_update_takeover(*existing_pid, current_executable, handoff_event_name, profile_identity, handover_timeout);
+#else
+            auto takeover_or_error = request_live_update_takeover(socket_path, current_executable, handoff_event_name, handover_timeout);
+#endif
+            if (!takeover_or_error.is_error()) {
+                switch (takeover_or_error.value()) {
+                case LiveUpdateTakeoverOutcome::Rejected:
+                    return ProcessDisposition::ExitProcess;
+                case LiveUpdateTakeoverOutcome::BrowserIsUnresponsive:
+                    return ProcessDisposition::BrowserIsUnresponsive;
+                case LiveUpdateTakeoverOutcome::Accepted: {
+#if defined(AK_OS_WINDOWS)
+                    static constexpr DWORD live_update_handoff_wait_ms = 5'000;
+                    if (handoff_event && old_hub_process) {
+                        HANDLE handles[2] = { handoff_event, old_hub_process };
+                        WaitForMultipleObjects(2, handles, FALSE, live_update_handoff_wait_ms);
+                    } else if (handoff_event) {
+                        WaitForSingleObject(handoff_event, live_update_handoff_wait_ms);
+                    } else if (old_hub_process) {
+                        WaitForSingleObject(old_hub_process, live_update_handoff_wait_ms);
+                    }
+#else
+                    auto deadline = MonotonicTime::now() + browser_exit_timeout;
+                    while (read_pid_file(pid_path) == existing_pid && !process_is_gone(*existing_pid) && MonotonicTime::now() < deadline)
+                        (void)Core::System::sleep_ms(10);
+#endif
+                    break;
+                }
+                case LiveUpdateTakeoverOutcome::NoServer:
+                case LiveUpdateTakeoverOutcome::BrowserIsGone:
+                    // Graceful fallback: no running instance to take over from, proceed to normal startup.
+                    break;
+                }
+            }
+        }
+    }
+
     auto startup_lock = TRY(Core::File::open(startup_lock_path, Core::File::OpenMode::ReadWrite));
     // NB: Whoever has the lock is starting on this profile as well. We do not wait for it here, as one that is stuck
     //     would keep every later launch waiting, with nothing to show the user. Without the lock, we can still reach
@@ -276,9 +343,6 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
         has_startup_lock = true;
         return {};
     };
-
-    auto [socket_path, pid_path] = TRY(Process::paths_for_process(process_name, runtime_directory));
-    auto ui_pid_path = ByteString::formatted("{}.ui", pid_path);
 
     // NB: Each round finds a browser that is gone, or ends one. Other launches wait for the lock meanwhile, so rounds
     //     only run out if something keeps bringing the PID file back.
@@ -539,6 +603,110 @@ ErrorOr<void> BrowserProcess::connect_as_server(ByteString const& socket_path)
 }
 #endif
 
+static BrowserProcess::LiveUpdateTakeoverOutcome send_live_update_takeover_request(UIProcessClient& client, ByteString const& new_executable, ByteString const& handoff_event_name, AK::Duration timeout)
+{
+    auto deadline = MonotonicTime::now() + timeout;
+    auto response = client.send_sync_until<Messages::UIProcessServer::RequestLiveUpdateRestart>(deadline, new_executable, handoff_event_name);
+    if (response)
+        return response->accepted() ? BrowserProcess::LiveUpdateTakeoverOutcome::Accepted : BrowserProcess::LiveUpdateTakeoverOutcome::Rejected;
+    if (client.is_open() && MonotonicTime::now() >= deadline)
+        return BrowserProcess::LiveUpdateTakeoverOutcome::BrowserIsUnresponsive;
+    return BrowserProcess::LiveUpdateTakeoverOutcome::BrowserIsGone;
+}
+
+#if defined(AK_OS_MACOS)
+ErrorOr<BrowserProcess::LiveUpdateTakeoverOutcome> BrowserProcess::request_live_update_takeover(pid_t pid, ByteString const& new_executable, ByteString const& handoff_event_name, StringView profile_identity, AK::Duration handover_timeout)
+{
+    auto process_name = ByteString::formatted("Ladybird-{}", profile_identity);
+    auto server_port = Core::MachPort::look_up_from_bootstrap_server(mach_server_name_for_process(process_name, pid));
+    if (server_port.is_error())
+        return LiveUpdateTakeoverOutcome::NoServer;
+
+    auto transport_ports = IPC::bootstrap_transport_from_server_port(server_port.value(), min(handover_timeout, AK::Duration::from_seconds(5)));
+    if (transport_ports.is_error())
+        return process_is_gone(pid) ? LiveUpdateTakeoverOutcome::BrowserIsGone : LiveUpdateTakeoverOutcome::BrowserIsUnresponsive;
+
+    auto client = UIProcessClient::construct(TRY(IPC::Transport::create(move(transport_ports.value().receive_right), move(transport_ports.value().send_right))));
+    return send_live_update_takeover_request(*client, new_executable, handoff_event_name, handover_timeout);
+}
+#else
+ErrorOr<BrowserProcess::LiveUpdateTakeoverOutcome> BrowserProcess::request_live_update_takeover(ByteString const& socket_path, ByteString const& new_executable, ByteString const& handoff_event_name, AK::Duration handover_timeout)
+{
+    auto socket = Core::LocalSocket::connect(socket_path);
+    if (socket.is_error()) {
+        if (socket.error().is_errno() && (socket.error().code() == ECONNREFUSED || socket.error().code() == ENOENT))
+            return LiveUpdateTakeoverOutcome::NoServer;
+        return socket.release_error();
+    }
+
+    auto transport = TRY(IPC::Transport::from_socket(socket.release_value()));
+    auto client = UIProcessClient::construct(move(transport));
+    return send_live_update_takeover_request(*client, new_executable, handoff_event_name, handover_timeout);
+}
+#endif
+
+void BrowserProcess::release_profile_for_handoff(ByteString const& handoff_event_name)
+{
+    if (m_released_for_handoff)
+        return;
+    m_released_for_handoff = true;
+
+#if defined(AK_OS_MACOS)
+    if (Application::is_initialized())
+        Application::the().set_browser_process_transport_handler({});
+#endif
+    m_local_server = nullptr;
+
+    OwnPtr<Core::File> startup_lock;
+    if (!m_startup_lock_path.is_empty()) {
+        if (auto lock_file = Core::File::open(m_startup_lock_path, Core::File::OpenMode::ReadWrite); !lock_file.is_error()) {
+            if (auto locked = lock_until(*lock_file.value(), MonotonicTime::now() + AK::Duration::from_seconds(2)); !locked.is_error() && locked.value())
+                startup_lock = lock_file.release_value();
+        }
+    }
+
+    auto pid_file_is_ours = m_pid_file && read_pid_file(m_pid_path) == Core::System::getpid();
+
+    if (pid_file_is_ours && !m_ui_pid_path.is_empty())
+        (void)FileSystem::remove(m_ui_pid_path, FileSystem::RecursionMode::Disallowed);
+    m_ui_pid_path = {};
+
+    if (m_pid_file) {
+#if defined(AK_OS_WINDOWS)
+        (void)m_pid_file->truncate(0);
+        m_pid_file->close();
+#endif
+        m_pid_file = nullptr;
+        if (pid_file_is_ours)
+            (void)FileSystem::remove(m_pid_path, FileSystem::RecursionMode::Disallowed);
+    }
+    m_pid_path = {};
+
+    if (!m_socket_path.is_empty()) {
+        if (pid_file_is_ours)
+            (void)FileSystem::remove(m_socket_path, FileSystem::RecursionMode::Disallowed);
+        m_socket_path = {};
+    }
+
+#if defined(AK_OS_WINDOWS)
+    if (handoff_event_name.starts_with("Local\\LadybirdHandoffReady-"sv)) {
+        if (auto wide_name = to_wide_string(handoff_event_name); !wide_name.is_error()) {
+            if (auto* event = OpenEventW(EVENT_MODIFY_STATE, FALSE, wide_name.value().data())) {
+                SetEvent(event);
+                CloseHandle(event);
+            }
+        }
+    }
+    if (startup_lock) {
+        OVERLAPPED overlapped {};
+        UnlockFileEx(startup_lock->handle().native(), 0, MAXDWORD, MAXDWORD, &overlapped);
+    }
+#else
+    (void)handoff_event_name;
+#endif
+    startup_lock = nullptr;
+}
+
 void BrowserProcess::accept_transport(NonnullOwnPtr<IPC::Transport> transport)
 {
     auto client = UIProcessConnectionFromClient::construct(move(transport), ++m_next_client_id);
@@ -551,10 +719,18 @@ void BrowserProcess::accept_transport(NonnullOwnPtr<IPC::Transport> transport)
         if (this->on_new_window)
             this->on_new_window(raw_urls, is_private);
     };
+
+    client->on_live_update_restart = [this](ByteString const& new_executable, ByteString const& handoff_event_name) {
+        if (this->on_live_update_restart)
+            return this->on_live_update_restart(new_executable, handoff_event_name);
+        return false;
+    };
 }
 
 BrowserProcess::~BrowserProcess()
 {
+    if (m_released_for_handoff)
+        return;
 #if defined(AK_OS_MACOS)
     if (Application::is_initialized())
         Application::the().set_browser_process_transport_handler({});
@@ -617,6 +793,13 @@ void UIProcessConnectionFromClient::create_new_window(Vector<ByteString> urls, I
 {
     if (on_new_window)
         on_new_window(urls.is_empty() ? Vector<URL::URL> {} : sanitize_urls(urls), is_private);
+}
+
+Messages::UIProcessServer::RequestLiveUpdateRestartResponse UIProcessConnectionFromClient::request_live_update_restart(ByteString new_executable, ByteString handoff_event_name)
+{
+    if (on_live_update_restart)
+        return on_live_update_restart(new_executable, handoff_event_name);
+    return false;
 }
 
 }

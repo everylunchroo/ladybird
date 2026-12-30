@@ -597,6 +597,7 @@ impl Handler for Rc<Service> {
         crash_compositor_process => CrashCompositorProcess,
         launch_devtools_client => LaunchDevtoolsClient,
         reset_private_browsing_session => ResetPrivateBrowsingSession,
+        release_profile_for_handoff => ReleaseProfileForHandoff,
         ui_info_changed => UiInfoChanged,
         forget_state_of_discarded_tab => ForgetStateOfDiscardedTab,
         release_held_navigation => ReleaseHeldNavigation,

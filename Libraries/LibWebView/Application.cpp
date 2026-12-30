@@ -573,6 +573,7 @@ void BrowserArguments::add_options(Core::ArgsParser& args_parser)
     // FIXME: Offer this on Windows as well, once an unresponsive browser can be ended there.
     args_parser.add_option(replace_browser_from_before, "End a browser that is running for the profile if it is unresponsive and started before this time, and start in its place", "replace-unresponsive-browser-from-before", 0, "unix-time-in-milliseconds");
 #endif
+    args_parser.add_option(live_update_takeover, "Take over a running browser profile for a pre-warmed live update", "live-update-takeover", 0, "token", Core::ArgsParser::OptionHideMode::CommandLineAndMarkdown);
 #if !defined(AK_OS_ANDROID)
     args_parser.add_option(stats_log_directory, "Directory for process statistics (JSON lines)", "stats-log-dir", 0, "path");
     args_parser.add_option(profile_name, "Select or create a named profile", "profile", 0, "name");
@@ -800,6 +801,8 @@ ErrorOr<void> BrowserArguments::build_options(BrowserOptions& browser_options, R
         browser_options.window_height = *window_height;
     if (device_pixel_ratio.has_value())
         browser_options.device_pixel_ratio = *device_pixel_ratio;
+    if (live_update_takeover.has_value() && !live_update_takeover->is_empty())
+        browser_options.live_update_takeover_token = ByteString { *live_update_takeover };
 
 #if !defined(AK_OS_WINDOWS)
     if (headless_mode == HeadlessMode::Terminal)
@@ -881,7 +884,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     m_browser_process = make<BrowserProcess>();
     if (coordinate_browser_process) {
         auto replace_from_before = parsed_arguments.replace_browser_from_before.map([](auto milliseconds) { return UnixDateTime::from_milliseconds_since_epoch(milliseconds); });
-        auto disposition = TRY(m_browser_process->connect(m_browser_options.raw_urls, m_browser_options.new_window, profile().paths().runtime, profile_identity, ui_process_id(), replace_from_before));
+        auto disposition = TRY(m_browser_process->connect(m_browser_options.raw_urls, m_browser_options.new_window, profile().paths().runtime, profile_identity, ui_process_id(), replace_from_before, m_browser_options.live_update_takeover_token));
         if (disposition != BrowserProcess::ProcessDisposition::ContinueMainProcess) {
             // NB: Only a browser that starts loads or forgets extensions, and the one that runs already has.
             if (!m_extension_directories.is_empty() || !m_extension_ids_to_forget.is_empty())
@@ -3262,7 +3265,7 @@ ErrorOr<void> Application::launch_services()
             auto previous_session_cookies = CookieJar::PreviousSessionCookies::Discard;
             if (might_share_profile)
                 previous_session_cookies = CookieJar::PreviousSessionCookies::Ignore;
-            else if (m_settings->restore_previous_session())
+            else if (m_settings->restore_previous_session() || m_browser_options.live_update_takeover_token.has_value())
                 previous_session_cookies = CookieJar::PreviousSessionCookies::Restore;
             m_default_session->cookie_jar = TRY(CookieJar::create(database, previous_session_cookies));
         } else {
@@ -4879,6 +4882,15 @@ void Application::set_shows_compositor_layers(bool shows)
         view.update_ui_overlays();
         return IterationDecision::Continue;
     });
+}
+
+void Application::release_profile_for_handoff(ByteString const& handoff_event_name)
+{
+    if (m_default_session && m_default_session->cookie_jar)
+        m_default_session->cookie_jar->flush_and_close_for_handoff();
+    if (m_browser_process)
+        m_browser_process->release_profile_for_handoff(handoff_event_name);
+    Core::EventLoop::current().quit(0);
 }
 
 // The options every page hosting the tab's document runs with.

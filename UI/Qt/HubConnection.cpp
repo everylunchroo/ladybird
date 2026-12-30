@@ -73,7 +73,8 @@ void HubConnection::did_initialize(Optional<URL::URL> new_tab_page_override)
 void HubConnection::die()
 {
     // NB: A Hub that ends before answering initialize() has just found that there is nothing for us to do.
-    if (!m_did_initialize)
+    //     A Hub tearing down after ReleaseProfileForHandoff is an intentional live-update handoff.
+    if (!m_did_initialize || m_releasing_for_handoff)
         return;
 
     // The UI has nothing left to show without the Hub.
@@ -1118,6 +1119,11 @@ void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivat
 {
     if (auto& application = Application::the(); application.on_new_window)
         application.on_new_window(urls, is_private);
+}
+
+void HubConnection::app_restart_for_live_update(ByteString new_executable, ByteString handoff_event_name)
+{
+    Application::the().begin_live_update_handoff(move(new_executable), move(handoff_event_name));
 }
 
 void HubConnection::web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private)

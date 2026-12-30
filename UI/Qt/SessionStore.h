@@ -282,6 +282,7 @@ public:
     Optional<WebView::SessionHistorySnapshot> load_tab_history(SessionTabId);
 
     void flush_dirty_state();
+    void checkpoint_and_close();
 
     // Fired when a flush completes a previously failed close or an entry is forgotten.
     Function<void()> on_closed_units_changed;

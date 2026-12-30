@@ -30,6 +30,7 @@ struct WEBVIEW_API BrowserArguments {
     bool new_window { false };
     bool private_window { false };
     Optional<i64> replace_browser_from_before;
+    Optional<StringView> live_update_takeover;
     StringView stats_log_directory;
     Optional<StringView> profile_name;
     Optional<StringView> profile_path;

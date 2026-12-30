@@ -343,6 +343,11 @@ void hub_toggle_devtools_enabled()
         static_cast<WebView::Application&>(Application::the()).display_error_dialog(MUST(String::formatted("Unable to start DevTools: {}", result.error())));
 }
 
+void hub_release_profile_for_handoff(Arguments::ReleaseProfileForHandoff& arguments)
+{
+    Application::the().release_profile_for_handoff(arguments.handoff_event_name);
+}
+
 void hub_check_for_updates(Arguments::CheckForUpdates& arguments)
 {
     [[maybe_unused]] auto& trigger = arguments.trigger;

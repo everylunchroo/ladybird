@@ -128,6 +128,7 @@ public:
     static Settings& settings() { return *the().m_settings; }
     static Profile const& profile() { return *the().m_profile; }
     BrowserProcess& browser_process() { return *m_browser_process; }
+    void release_profile_for_handoff(ByteString const& handoff_event_name);
     bool should_exit_after_profile_coordination() const { return m_should_exit_after_profile_coordination; }
     // Whether the process exits because a browser is running for the profile, but does not take what we were asked to
     // open.

@@ -34,12 +34,14 @@ public:
 
     Function<void(Vector<URL::URL> const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&, IsPrivate)> on_new_window;
+    Function<bool(ByteString const& new_executable, ByteString const& handoff_event_name)> on_live_update_restart;
 
 private:
     UIProcessConnectionFromClient(NonnullOwnPtr<IPC::Transport>, int client_id);
 
     virtual void create_new_tab(Vector<ByteString> urls) override;
     virtual void create_new_window(Vector<ByteString> urls, IsPrivate is_private) override;
+    virtual Messages::UIProcessServer::RequestLiveUpdateRestartResponse request_live_update_restart(ByteString new_executable, ByteString handoff_event_name) override;
 };
 
 class WEBVIEW_API BrowserProcess {
@@ -78,7 +80,9 @@ public:
     //     is gone cannot be seen or closed by the user, so a later launch ends it without asking if it is unresponsive.
     //     An unresponsive browser that started before replace_browser_from_before is ended as well. That is the time
     //     at which the user was asked about a browser, so one that started after it is not the one they agreed to end.
-    ErrorOr<ProcessDisposition> connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before);
+    ErrorOr<ProcessDisposition> connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before, Optional<ByteString> const& live_update_takeover_token = {});
+
+    void release_profile_for_handoff(ByteString const& handoff_event_name);
 
 #if defined(AK_OS_WINDOWS)
     void do_without_unix_sockets_for_testing() { m_has_no_unix_sockets_for_testing = true; }
@@ -86,9 +90,17 @@ public:
 
     Function<void(Vector<URL::URL> const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&, IsPrivate)> on_new_window;
+    Function<bool(ByteString const& new_executable, ByteString const& handoff_event_name)> on_live_update_restart;
 
 private:
     void accept_transport(NonnullOwnPtr<IPC::Transport>);
+    enum class LiveUpdateTakeoverOutcome : u8 {
+        Accepted,
+        Rejected,
+        NoServer,
+        BrowserIsGone,
+        BrowserIsUnresponsive,
+    };
     struct HandoverResult {
         Handover handover { Handover::BrowserIsGone };
         // The process that was found to be the browser, which is not taken from the PID file alone.
@@ -96,9 +108,11 @@ private:
     };
 #if defined(AK_OS_MACOS)
     ErrorOr<HandoverResult> connect_as_client(pid_t pid, Vector<ByteString> const& raw_urls, NewWindow new_window, StringView profile_identity, AK::Duration handover_timeout);
+    ErrorOr<LiveUpdateTakeoverOutcome> request_live_update_takeover(pid_t pid, ByteString const& new_executable, ByteString const& handoff_event_name, StringView profile_identity, AK::Duration handover_timeout);
     ErrorOr<void> connect_as_server();
 #else
     ErrorOr<HandoverResult> connect_as_client(ByteString const& socket_path, Vector<ByteString> const& raw_urls, NewWindow new_window, AK::Duration handover_timeout);
+    ErrorOr<LiveUpdateTakeoverOutcome> request_live_update_takeover(ByteString const& socket_path, ByteString const& new_executable, ByteString const& handoff_event_name, AK::Duration handover_timeout);
     ErrorOr<void> connect_as_server(ByteString const& socket_path);
 #endif
 
@@ -112,6 +126,7 @@ private:
 #if defined(AK_OS_WINDOWS)
     bool m_has_no_unix_sockets_for_testing { false };
 #endif
+    bool m_released_for_handoff { false };
 };
 
 }

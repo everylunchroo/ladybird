@@ -1666,4 +1666,16 @@ bool HistoryStore::PersistedStorage::remove_entries_accessed_since(UnixDateTime 
     return !result.is_error();
 }
 
+void HistoryStore::PersistedStorage::checkpoint()
+{
+    (void)m_database->execute_raw("PRAGMA wal_checkpoint(TRUNCATE);"sv);
+}
+
+void HistoryStore::checkpoint_and_close()
+{
+    m_storage->checkpoint();
+    m_storage = adopt_own<StorageImpl>(*new TransientStorage {});
+    m_is_disabled = true;
+}
+
 }

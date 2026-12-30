@@ -36,6 +36,7 @@ public:
     Optional<String> add_favicon(ByteBuffer favicon_png);
     Optional<ByteBuffer> favicon_png(StringView favicon_hash);
     void remove_unreferenced_favicons(HashTable<String> const& referenced_hashes);
+    void checkpoint_and_close();
 
 private:
     struct Statements {
@@ -54,6 +55,7 @@ private:
         virtual bool add_favicon(String const& hash, ByteBuffer favicon_png) = 0;
         virtual Optional<ByteBuffer> favicon_png(StringView hash) = 0;
         virtual void remove_unreferenced_favicons(HashTable<String> const& referenced_hashes) = 0;
+        virtual void checkpoint() { }
     };
 
     class TransientStorage final : public StorageImpl {
@@ -74,6 +76,7 @@ private:
         virtual bool add_favicon(String const& hash, ByteBuffer favicon_png) override;
         virtual Optional<ByteBuffer> favicon_png(StringView hash) override;
         virtual void remove_unreferenced_favicons(HashTable<String> const& referenced_hashes) override;
+        virtual void checkpoint() override;
 
     private:
         NonnullRefPtr<Database::Database> m_database;

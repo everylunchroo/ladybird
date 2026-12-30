@@ -214,6 +214,19 @@ CookieJar::~CookieJar()
     m_persisted_storage->synchronization_timer->on_timeout();
 }
 
+void CookieJar::flush_and_close_for_handoff()
+{
+    m_transient_storage.set_on_cookie_change({});
+
+    if (!m_persisted_storage.has_value())
+        return;
+
+    m_persisted_storage->synchronization_timer->stop();
+    m_persisted_storage->synchronization_timer->on_timeout();
+    (void)m_persisted_storage->database->execute_raw("PRAGMA wal_checkpoint(TRUNCATE);"sv);
+    m_persisted_storage.clear();
+}
+
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.8.3
 String CookieJar::get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const& context, HTTP::Cookie::SameSiteContext same_site_context, Optional<UnixDateTime>* earliest_expiry)
 {

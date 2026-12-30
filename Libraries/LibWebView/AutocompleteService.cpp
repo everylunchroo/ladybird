@@ -27,6 +27,14 @@ AutocompleteService::AutocompleteService(Core::EventLoop& main_event_loop, Optio
 
 AutocompleteService::~AutocompleteService()
 {
+    stop();
+}
+
+void AutocompleteService::stop()
+{
+    if (m_stopped)
+        return;
+    m_stopped = true;
     {
         MutexLocker locker(m_worker_mutex);
         m_stopping = true;

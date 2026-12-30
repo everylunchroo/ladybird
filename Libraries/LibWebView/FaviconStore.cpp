@@ -100,6 +100,12 @@ void FaviconStore::remove_unreferenced_favicons(HashTable<String> const& referen
     m_storage->remove_unreferenced_favicons(referenced_hashes);
 }
 
+void FaviconStore::checkpoint_and_close()
+{
+    m_storage->checkpoint();
+    m_storage = adopt_own<StorageImpl>(*new TransientStorage {});
+}
+
 Optional<ByteBuffer> FaviconStore::TransientStorage::favicon_png(StringView hash)
 {
     if (auto favicon = m_favicons.get(hash); favicon.has_value())
@@ -180,6 +186,11 @@ void FaviconStore::PersistedStorage::remove_unreferenced_favicons(HashTable<Stri
     });
     if (result.is_error())
         warnln("Unable to remove unreferenced favicons: {}", result.error());
+}
+
+void FaviconStore::PersistedStorage::checkpoint()
+{
+    (void)m_database->execute_raw("PRAGMA wal_checkpoint(TRUNCATE);"sv);
 }
 
 }

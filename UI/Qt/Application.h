@@ -33,6 +33,9 @@
 #include <UI/Qt/UpdateInstaller.h>
 
 #include <QApplication>
+#if defined(AK_OS_WINDOWS)
+#    include <QFileSystemWatcher>
+#endif
 #include <QPointer>
 #include <QSet>
 #include <QString>
@@ -40,10 +43,12 @@
 
 class QAction;
 class QActionGroup;
+class QFileSystemWatcher;
 class QKeySequence;
 class QMenu;
 class QMenuBar;
 class QMimeData;
+class QTimer;
 class QWidget;
 
 namespace Ladybird {
@@ -197,9 +202,10 @@ public:
     ErrorOr<RunningUpdateInstaller> (*run_update_installer)(ByteString const&, StringView) = RunningUpdateInstaller::start;
     void offer_restart_after_update(WebView::UpdateCheckTrigger);
     Optional<QString> update_button_label() const;
-    bool is_update_button_enabled() const { return m_restart != Restart::ByInstaller; }
+    bool is_update_button_enabled() const { return m_restart != Restart::ByInstaller && !m_live_update_prewarm_in_progress && !m_live_update_handoff_in_progress; }
     void show_update_popover(BrowserWindow&);
     void restart();
+    void begin_live_update_handoff(ByteString new_executable, ByteString handoff_event_name);
     Optional<RestartCommand> take_restart_command();
     bool is_finishing_quit() const { return m_quit_is_finishing; }
     bool is_deciding_on_downloads() const { return m_download_prompt; }
@@ -587,15 +593,30 @@ private:
 #if defined(AK_OS_LINUX)
     void watch_for_replaced_installation();
     RefPtr<Core::FileWatcher> m_installation_watcher;
+#elif defined(AK_OS_WINDOWS)
+    void watch_for_staged_windows_update();
+    QPointer<QFileSystemWatcher> m_staged_update_watcher;
+    Optional<String> m_running_install_version;
+    Optional<String> m_initial_staged_version;
+    Optional<String> m_last_offered_staged_version;
 #endif
+    bool spawn_prewarmed_live_update();
+    void complete_live_update_handoff();
+
     enum class Restart : u8 {
         None,
         ByLadybird,
         ByUpdater,
         ByInstaller,
+        ByLiveUpdateHandoff,
     };
     Restart m_restart { Restart::None };
     bool m_installation_replaced { false };
+    bool m_live_update_prewarm_in_progress { false };
+    bool m_live_update_handoff_in_progress { false };
+    Optional<ByteString> m_live_update_handoff_event_name;
+    Optional<ByteString> m_live_update_target_executable;
+    QPointer<QTimer> m_live_update_spawn_fallback_timer;
 
     struct UpdateOffer {
         enum class Kind : u8 {

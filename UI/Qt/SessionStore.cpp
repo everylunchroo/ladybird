@@ -2447,6 +2447,17 @@ void SessionStore::mark_clean_exit(AfterExit after_exit)
         dbgln("Unable to record a clean exit in the session store: {}", result.error());
 }
 
+void SessionStore::checkpoint_and_close()
+{
+    if (m_flush_timer)
+        m_flush_timer->stop();
+    flush_dirty_state();
+    if (m_persisted_storage.has_value()) {
+        (void)m_persisted_storage->database->execute_raw("PRAGMA wal_checkpoint(TRUNCATE);"sv);
+        m_persisted_storage.clear();
+    }
+}
+
 // A close that failed to write leaves what it closed among the open windows and tabs, where a pinned tab would be kept,
 // and would write it back once it is tried again. Nothing closed is kept, so such a close removes its rows instead. Only
 // the window that the next launch brings back is written as it was closed, since its pending close alone holds the latest

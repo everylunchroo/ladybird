@@ -61,6 +61,7 @@ private:
 
     FFI::Service const& m_service;
     IPC::ReplyScope m_extension_requests;
+    bool m_live_update_handoff_in_progress { false };
 };
 
 }

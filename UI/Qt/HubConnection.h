@@ -42,6 +42,7 @@ public:
     void did_initialize(Optional<URL::URL> new_tab_page_override);
     Optional<URL::URL> const& new_tab_page_override() const { return m_new_tab_page_override; }
     void release_download_path_quit_lock() { m_download_path_quit_lock.clear(); }
+    void set_releasing_for_handoff() { m_releasing_for_handoff = true; }
 
     // The UI has no network of its own. The Hub makes the few requests it needs, each of a kind the Hub knows and checks.
     Function<void()> fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate, Function<void(Hub::RequestResponse)>);
@@ -54,6 +55,7 @@ private:
     Core::GeolocationProvider* ensure_geolocation_provider();
 
     bool m_did_initialize { false };
+    bool m_releasing_for_handoff { false };
     size_t m_pending_download_paths { 0 };
     Optional<QEventLoopLocker> m_download_path_quit_lock;
     // Exists while the system asks the user if the browser may have the location. The provider can still end it as it
@@ -81,6 +83,7 @@ private:
     virtual void crash_reports_changed() override;
     virtual void app_open_new_tab(Vector<URL::URL> urls) override;
     virtual void app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private) override;
+    virtual void app_restart_for_live_update(ByteString new_executable, ByteString handoff_event_name) override;
     virtual void pip_open(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size) override;
     virtual void pip_hide(u64 view_id) override;
     virtual void pip_set_video_size(u64 view_id, Gfx::IntSize video_size) override;
