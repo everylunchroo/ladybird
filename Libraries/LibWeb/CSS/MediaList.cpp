@@ -58,7 +58,7 @@ static Parser::ValueParserFFI::MediaFeatureEnvironment media_feature_environment
 bool StyleEngineFFI::web_css_media_features(DOM::Node const* document, Parser::ValueParserFFI::MediaFeatureEnvironment* features)
 {
     auto window = as<DOM::Document>(*document).window();
-    if (!window)
+    if (!window || !window->associated_document_if_any())
         return false;
     *features = media_feature_environment(*window);
     return true;
