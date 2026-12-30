@@ -1234,6 +1234,12 @@ impl SubgridBlockSizeMemo {
     }
 }
 
+/// Content inline sizes measured for row-only subgrids during one run of an independent grid, shared by every
+/// subgrid context nested under it so nested `grid-template-rows: subgrid` layouts measure each key once instead of
+/// blowing up exponentially.
+type RowOnlySubgridContentInlineSizesMemo =
+    std::rc::Rc<std::cell::RefCell<HashMap<RowOnlySubgridContentInlineSizesKey, sizing_context::ContentSizes>>>;
+
 pub(crate) struct GridFormattingContext<'pass> {
     run: FormattingContextRun<'pass>,
     /// What the grid container's fragment shows of its tracks, where the run builds fragments.
@@ -1312,18 +1318,18 @@ pub(crate) struct GridFormattingContext<'pass> {
     last_found_item_index: Cell<usize>,
     items_to_fork: OnceCell<Vec<usize>>,
     /// The content inline sizes of the row-only subgrids among the items, measured with this grid as their parent
-    /// grid. They are kept across the runs of this grid, keyed by what they depend on from it.
-    row_only_subgrid_content_inline_sizes:
-        std::cell::RefCell<Vec<(RowOnlySubgridContentInlineSizesKey, sizing_context::ContentSizes)>>,
+    /// grid. Shared across nested subgrids so deeply nested row subgrids do not re-measure exponentially.
+    row_only_subgrid_content_inline_sizes: std::cell::OnceCell<RowOnlySubgridContentInlineSizesMemo>,
 }
 
 /// What the content inline sizes of a row-only subgrid depend on, beyond its own content: the percentage bases it's
 /// measured with, where it's placed in its parent grid, and the parent grid's lines, which place its items.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct RowOnlySubgridContentInlineSizesKey {
     subgrid: Node,
-    constraints: ContainingBlockConstraints,
-    placement: GridItemPlacement,
+    percentage_bases: [Option<i32>; 3],
+    placement: [i32; 6],
+    spans: [usize; 2],
     column_lines: Vec<Vec<LineName>>,
     row_lines: Vec<Vec<LineName>>,
 }
@@ -1478,6 +1484,7 @@ impl<'pass> ParentGridData<'pass> {
 pub(crate) struct SubgridParent<'pass> {
     grid: ParentGridData<'pass>,
     block_size_memo: SubgridBlockSizeMemo,
+    row_only_content_inline_sizes_memo: RowOnlySubgridContentInlineSizesMemo,
 }
 
 impl SubgridParent<'_> {
@@ -1673,7 +1680,9 @@ impl<'pass> GridFormattingContext<'pass> {
             item_runs_offered_to_row_measurements: None,
             last_found_item_index: Cell::new(0),
             items_to_fork: OnceCell::new(),
-            row_only_subgrid_content_inline_sizes: std::cell::RefCell::new(Vec::new()),
+            row_only_subgrid_content_inline_sizes: subgrid_parent
+                .map(|parent| std::cell::OnceCell::from(parent.row_only_content_inline_sizes_memo.clone()))
+                .unwrap_or_default(),
             collected_items: Vec::new(),
             table_inline_layout_of_item: Cell::new(None),
             in_flow_items_margin_box_block_extent: None,
@@ -1685,6 +1694,7 @@ impl<'pass> GridFormattingContext<'pass> {
         if self.parent_grid.is_none() {
             // A subgrid shares its parent grid's memo, so only an independent grid starts a fresh one.
             self.subgrid_block_size_memo = std::cell::OnceCell::new();
+            self.row_only_subgrid_content_inline_sizes = std::cell::OnceCell::new();
         }
         self.available_space = Some(input.available_space);
         self.layout_input = Some(input);
@@ -1722,6 +1732,11 @@ impl<'pass> GridFormattingContext<'pass> {
         self.subgrid_block_size_memo.get_or_init(SubgridBlockSizeMemo::default)
     }
 
+    fn row_only_subgrid_content_inline_sizes_memo(&self) -> &RowOnlySubgridContentInlineSizesMemo {
+        self.row_only_subgrid_content_inline_sizes
+            .get_or_init(RowOnlySubgridContentInlineSizesMemo::default)
+    }
+
     /// What `child`, an item of this grid laid out in a grid formatting context of its own, takes from this grid as
     /// its parent grid, where it declares a subgrid axis.
     pub(crate) fn subgrid_parent_of(&self, child: Node) -> Option<SubgridParent<'_>> {
@@ -1729,6 +1744,7 @@ impl<'pass> GridFormattingContext<'pass> {
             SubgridParent {
                 grid: ParentGridData::for_child_container(self, child),
                 block_size_memo: self.subgrid_block_size_memo().clone(),
+                row_only_content_inline_sizes_memo: self.row_only_subgrid_content_inline_sizes_memo().clone(),
             }
         })
     }
@@ -4441,20 +4457,29 @@ impl<'pass> GridFormattingContext<'pass> {
         subgrid: GridItem,
         constraints: ContainingBlockConstraints,
     ) -> sizing_context::ContentSizes {
+        let placement = subgrid.placement();
         let key = RowOnlySubgridContentInlineSizesKey {
             subgrid: subgrid.box_,
-            constraints,
-            placement: subgrid.placement(),
+            percentage_bases: [
+                constraints.percentage_basis_inline_size,
+                constraints.percentage_basis_block_size,
+                constraints.quirks_mode_percentage_basis_block_size,
+            ]
+            .map(|basis| basis.map(CssPixels::raw_value)),
+            placement: [
+                placement.row,
+                placement.column,
+                placement.extra_margin_top.raw_value(),
+                placement.extra_margin_right.raw_value(),
+                placement.extra_margin_bottom.raw_value(),
+                placement.extra_margin_left.raw_value(),
+            ],
+            spans: [placement.row_span, placement.column_span],
             column_lines: self.column_lines.clone(),
             row_lines: self.row_lines.clone(),
         };
-        if let Some((_, sizes)) = self
-            .row_only_subgrid_content_inline_sizes
-            .borrow()
-            .iter()
-            .find(|(measured_key, _)| *measured_key == key)
-        {
-            return *sizes;
+        if let Some(&sizes) = self.row_only_subgrid_content_inline_sizes_memo().borrow().get(&key) {
+            return sizes;
         }
         let content_inline_size_under = |inline_size| {
             self.measure_subgrid(subgrid, |context, _| {
@@ -4483,9 +4508,9 @@ impl<'pass> GridFormattingContext<'pass> {
                 .margin_box_contributions();
             sizes = sizes.largest_of(legend_sizes);
         }
-        self.row_only_subgrid_content_inline_sizes
+        self.row_only_subgrid_content_inline_sizes_memo()
             .borrow_mut()
-            .push((key, sizes));
+            .insert(key, sizes);
         sizes
     }
 
@@ -9170,7 +9195,7 @@ pub(crate) const REPEAT_AUTO_FIT: u8 = 0;
 const REPEAT_AUTO_FILL: u8 = 1;
 pub(crate) const REPEAT_FIXED: u8 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LineName {
     pub(crate) name_index: u32,
     pub(crate) raw: usize,

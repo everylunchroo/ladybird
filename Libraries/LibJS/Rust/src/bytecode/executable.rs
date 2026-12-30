@@ -1095,6 +1095,10 @@ pub struct Executable {
     rare_data: Owned<ExecutableRareData>,
     /// Which interpreter handlers the executable's frames run with, see `head.dispatch_table_index`.
     interpreter_tier: Cell<InterpreterTier>,
+    /// Non-zero id of the Debugger this executable has already been registered with, so repeated
+    /// executions skip borrowing and hashing into the debugger's executable set. Fits in the
+    /// padding after `interpreter_tier`.
+    registered_debugger_id: Cell<u32>,
     /// The property keys, made once, since turning a string into a property key checks whether it is an array index.
     property_keys: BlockSlice<PropertyKey>,
     /// The functions the bytecode creates, which NewFunction and NewClass refer to by index.
@@ -1308,6 +1312,7 @@ impl Executable {
             jit: Owned::empty(),
             rare_data: Owned::empty(),
             interpreter_tier: Cell::new(InterpreterTier::Plain),
+            registered_debugger_id: Cell::new(0),
             property_keys,
             shared_function_data,
             name: FlyStringSlot::new(None),
@@ -1484,6 +1489,16 @@ impl Executable {
         }
         executable.source_code = source_code.cloned();
         executable
+    }
+
+    #[inline]
+    pub fn registered_debugger_id(&self) -> u32 {
+        self.registered_debugger_id.get()
+    }
+
+    #[inline]
+    pub fn set_registered_debugger_id(&self, debugger_id: u32) {
+        self.registered_debugger_id.set(debugger_id);
     }
 
     pub fn head(executable: Gc<Executable>) -> Gc<ExecutableHead> {
@@ -2357,6 +2372,7 @@ unsafe impl Trace for Executable {
             code: _,
             feedback: _,
             interpreter_tier: _,
+            registered_debugger_id: _,
             name: _,
             source_code: _,
             tables: _,

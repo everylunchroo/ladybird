@@ -32,10 +32,13 @@ pub(crate) fn derive_state_after_tree_change(main_thread: &mut MainThread<'_>, n
     if !node.document_core().may_have_blocking_wheel_event_listener() {
         return;
     }
-    if is_slot(node) {
-        update_state_for_subtree(main_thread, node);
+    let flipped = if is_slot(node) {
+        update_state_for_subtree(main_thread, node)
     } else {
-        update_state(main_thread, node);
+        update_state(main_thread, node)
+    };
+    if flipped && node.is_connected() {
+        super::event_listeners::notify_connected_blocking_wheel_state_changed(main_thread, node.document());
     }
 }
 
@@ -79,10 +82,9 @@ fn update_state(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
 }
 
 /// Derives the state of the shadow-including inclusive descendants of `root` and the nodes assigned to its slots.
-pub(super) fn update_state_for_subtree(main_thread: &mut MainThread<'_>, root: NodeRef) {
+pub(super) fn update_state_for_subtree(main_thread: &mut MainThread<'_>, root: NodeRef) -> bool {
     if is_root_wheel_event_target(root) {
-        update_state(main_thread, root);
-        return;
+        return update_state(main_thread, root);
     }
 
     let marks_subtree = may_have_layout_box(root);
@@ -96,7 +98,7 @@ pub(super) fn update_state_for_subtree(main_thread: &mut MainThread<'_>, root: N
         if is_slot(node) {
             assign_slottables_of_slot_if_needed(main_thread, node);
             for index in 0..slot_core(&node).assigned_nodes().len() {
-                update_state_for_subtree(main_thread, slot_core(&node).assigned_nodes().get(index));
+                any_flipped |= update_state_for_subtree(main_thread, slot_core(&node).assigned_nodes().get(index));
             }
         }
         // A top layer element's boxes are outside the subtree's box.
@@ -109,4 +111,5 @@ pub(super) fn update_state_for_subtree(main_thread: &mut MainThread<'_>, root: N
     if any_flipped && marks_subtree {
         set_subtree_needs_repaint(main_thread, root, RepaintBackdrop::No);
     }
+    any_flipped
 }

@@ -12,16 +12,20 @@
 //! https://html.spec.whatwg.org/multipage/semantics.html#htmllinkelement, and fetching the resources of links,
 //! https://html.spec.whatwg.org/multipage/semantics.html#fetching-and-processing-a-resource-from-a-link-element
 
+use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use ak::Utf16String;
 use libfetch_rust::ffi::{FfiHeader, header_list_from_ffi};
-use libfetch_rust::infrastructure::http::request::{Destination as RecordDestination, RequestPolicyContainer};
+use libfetch_rust::infrastructure::http::request::{
+    CredentialsMode, Destination as RecordDestination, Mode, RequestPolicyContainer,
+};
 use libhttp_rust::header::get_decode_and_split_link_header_value;
 use libhttp_rust::header_list::HeaderListView;
 use libhttp_rust::link_header::{Link, parse_link_field_value};
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, Trace, Vm};
 use liburl_rust::origin::Origin;
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
@@ -351,13 +355,128 @@ fn create_a_link_request(options: &LinkProcessingOptions) -> Option<Infrastructu
     Some(request)
 }
 
-#[derive(Trace)]
+#[derive(Clone, Trace)]
 struct DefaultFetch {
     element: CppElement,
     #[gc(untraced)]
     fetch_generation: u64,
     #[gc(untraced)]
     request_url: Url,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct InFlightStylesheetKey {
+    document_ptr: usize,
+    url: Url,
+    mode: Mode,
+    credentials_mode: CredentialsMode,
+    referrer_policy: u8,
+    integrity: Vec<u16>,
+    nonce: Vec<u16>,
+}
+
+#[derive(Trace)]
+struct InFlightStylesheetEntry {
+    waiters: GcRefCell<Vec<DefaultFetch>>,
+    real_controller: GcRefCell<Option<CppFetchController>>,
+    #[gc(untraced)]
+    key: InFlightStylesheetKey,
+    #[gc(untraced)]
+    finished: Cell<bool>,
+}
+
+type InFlightStylesheetEntryRef = Gc<EmbedderCell<InFlightStylesheetEntry>>;
+
+static IN_FLIGHT_STYLESHEET_ENTRY_CLASS: EmbedderClass<InFlightStylesheetEntry> =
+    EmbedderClass::new("InFlightStylesheetEntry");
+
+impl EmbedderValue for InFlightStylesheetEntry {
+    const CLASS: &'static EmbedderClass<Self> = &IN_FLIGHT_STYLESHEET_ENTRY_CLASS;
+}
+
+thread_local! {
+    static IN_FLIGHT_STYLESHEETS: RefCell<HashMap<InFlightStylesheetKey, GcWeak<EmbedderCell<InFlightStylesheetEntry>>>> =
+        RefCell::new(HashMap::new());
+}
+
+impl InFlightStylesheetEntry {
+    fn create(vm: &Vm, key: InFlightStylesheetKey, first_waiter: DefaultFetch) -> InFlightStylesheetEntryRef {
+        IN_FLIGHT_STYLESHEET_ENTRY_CLASS.allocate(vm, |_| Self {
+            waiters: GcRefCell::new(vec![first_waiter]),
+            real_controller: GcRefCell::default(),
+            key,
+            finished: Cell::new(false),
+        })
+    }
+
+    fn remove_from_map(entry: InFlightStylesheetEntryRef) {
+        IN_FLIGHT_STYLESHEETS.with(|map| {
+            let mut map = map.borrow_mut();
+            let matches_entry = map
+                .get(&entry.key)
+                .and_then(GcWeak::get)
+                .is_some_and(|existing| existing == entry);
+            if matches_entry {
+                map.remove(&entry.key);
+            }
+        });
+    }
+}
+
+#[derive(Trace)]
+struct SharedStylesheetFetch {
+    entry: InFlightStylesheetEntryRef,
+}
+
+#[derive(Clone, Trace)]
+struct StylesheetWaiterStop {
+    link_fetch: LinkFetch,
+    entry: InFlightStylesheetEntryRef,
+}
+
+#[derive(Clone, Trace)]
+struct StylesheetRealStop {
+    entry: InFlightStylesheetEntryRef,
+}
+
+fn attach_stylesheet_waiter_controller(vm: &Vm, el: &CppElement, entry: InFlightStylesheetEntryRef) {
+    let waiter_controller = CppFetchController::create();
+    waiter_controller.set_stop_steps(
+        vm,
+        StylesheetWaiterStop {
+            link_fetch: LinkFetch::current(vm, el),
+            entry,
+        },
+        |vm, stop| {
+            if let Some(el) = stop.link_fetch.element() {
+                link::did_stop_fetch(el.on_main_thread(), el.cell());
+            }
+            if stop.entry.finished.get() {
+                return;
+            }
+            let has_remaining_active_waiter = {
+                let mut waiters = stop.entry.waiters.borrow_mut(vm);
+                waiters.retain(|waiter| {
+                    let same_link = stop
+                        .link_fetch
+                        .element
+                        .get()
+                        .is_some_and(|cell| cell.as_ptr() == waiter.element.as_ptr())
+                        && waiter.fetch_generation == stop.link_fetch.fetch_generation;
+                    !same_link && waiter.fetch_generation == fetch_generation_of(&waiter.element)
+                });
+                !waiters.is_empty()
+            };
+            if !has_remaining_active_waiter {
+                stop.entry.finished.set(true);
+                InFlightStylesheetEntry::remove_from_map(stop.entry);
+                if let Some(real_controller) = stop.entry.real_controller.replace(None) {
+                    real_controller.stop();
+                }
+            }
+        },
+    );
+    set_fetch_controller(el, Some(&waiter_controller));
 }
 
 pub(crate) fn run_linked_resource_steps(link: &NodeCell, steps: LinkedResourceSteps) {
@@ -398,7 +517,8 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
 
     // 5. Set request's initiator type to "css" if element's rel attribute contains the keyword stylesheet; "link"
     //    otherwise.
-    if link_types_of(el.on_main_thread(), el.cell()) & LINK_TYPE_STYLESHEET != 0 {
+    let is_stylesheet = link_types_of(el.on_main_thread(), el.cell()) & LINK_TYPE_STYLESHEET != 0;
+    if is_stylesheet {
         request.initiator_type = Some(InitiatorType::Css);
     } else {
         request.initiator_type = Some(InitiatorType::Link);
@@ -412,6 +532,68 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
         fetch_generation: fetch_generation_of(el),
         request_url: request.url().clone(),
     };
+
+    // Deduplicate identical in-flight stylesheet requests within the same document (including shadow roots)
+    // so repeated `<link rel="stylesheet">` elements share one network fetch.
+    if is_stylesheet {
+        let key = InFlightStylesheetKey {
+            document_ptr: el.document().as_ptr() as usize,
+            url: request.url().clone(),
+            mode: request.mode,
+            credentials_mode: request.credentials_mode,
+            referrer_policy: request.referrer_policy as u8,
+            integrity: request.integrity_metadata.to_utf16().into_owned(),
+            nonce: request.cryptographic_nonce_metadata.to_utf16().into_owned(),
+        };
+        let existing_entry = IN_FLIGHT_STYLESHEETS.with(|map| {
+            let mut map = map.borrow_mut();
+            let entry = map.get(&key).and_then(GcWeak::get).filter(|entry| !entry.finished.get());
+            if entry.is_none() {
+                map.remove(&key);
+            }
+            entry
+        });
+        if let Some(entry) = existing_entry {
+            entry.waiters.borrow_mut(vm).push(steps);
+            attach_stylesheet_waiter_controller(vm, el, entry);
+            return;
+        }
+
+        let entry = InFlightStylesheetEntry::create(vm, key.clone(), steps);
+        IN_FLIGHT_STYLESHEETS.with(|map| {
+            map.borrow_mut().insert(key, GcWeak::new(vm.heap(), entry));
+        });
+        let controller = fetch(
+            &el.relevant_settings_object(),
+            &materialize(&request),
+            &FetchAlgorithms {
+                body_intent: BodyIntent::ConsumeForCallback,
+                process_response: None,
+                process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(
+                    vm,
+                    SharedStylesheetFetch { entry },
+                )),
+            },
+            UseParallelQueue::No,
+        );
+        entry.real_controller.borrow_mut(vm).replace(controller.clone());
+        controller.set_stop_steps(vm, StylesheetRealStop { entry }, |vm, stop| {
+            if stop.entry.finished.replace(true) {
+                return;
+            }
+            InFlightStylesheetEntry::remove_from_map(stop.entry);
+            stop.entry.real_controller.replace(None);
+            let waiters = core::mem::take(&mut *stop.entry.waiters.borrow_mut(vm));
+            for waiter in waiters {
+                if waiter.fetch_generation == fetch_generation_of(&waiter.element) {
+                    link::did_stop_fetch(waiter.element.on_main_thread(), waiter.element.cell());
+                }
+            }
+        });
+        attach_stylesheet_waiter_controller(vm, el, entry);
+        return;
+    }
+
     let controller = fetch(
         &el.relevant_settings_object(),
         &materialize(&request),
@@ -431,6 +613,18 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
         };
         link::did_stop_fetch(el.on_main_thread(), el.cell());
     });
+}
+
+impl ProcessResponseConsumeBody for SharedStylesheetFetch {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+        self.entry.finished.set(true);
+        InFlightStylesheetEntry::remove_from_map(self.entry);
+        self.entry.real_controller.replace(None);
+        let waiters = core::mem::take(&mut *self.entry.waiters.borrow_mut(vm));
+        for waiter in waiters {
+            waiter.process_response(vm, response, body_bytes);
+        }
+    }
 }
 
 impl ProcessResponseConsumeBody for DefaultFetch {

@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use core::cell::RefCell;
+use std::collections::VecDeque;
+
 use ak::Utf16String;
 use liballocator::Vector;
 
 use crate::compile::ParsedDynamicFunction;
 use crate::gc::root::MarkedVec;
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::{CompilationType, Vm};
 use crate::layout::cell::Gc;
 use crate::layout::function_object::EcmascriptFunctionObject;
@@ -296,6 +300,100 @@ impl FunctionConstructor {
     }
 }
 
+/// Small bounded cache for repeated dynamic `Function(...)` compilations with identical kind,
+/// parameters, body, and muted-errors state.
+pub struct DynamicFunctionCache {
+    entries: RefCell<VecDeque<DynamicFunctionCacheEntry>>,
+}
+
+struct DynamicFunctionCacheEntry {
+    kind: FunctionKind,
+    source_text: Utf16String,
+    parameters: Vec<u16>,
+    body: Vec<u16>,
+    muted_errors: bool,
+    function_data: Gc<SharedFunctionInstanceData>,
+}
+
+impl Default for DynamicFunctionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DynamicFunctionCache {
+    const MAX_ENTRIES: usize = 64;
+    const MAX_SOURCE_CODE_UNITS: usize = 64 * 1024;
+
+    pub fn new() -> Self {
+        Self {
+            entries: RefCell::new(VecDeque::new()),
+        }
+    }
+
+    pub fn get(
+        &self,
+        kind: FunctionKind,
+        source_text: &Utf16String,
+        parameters: &[u16],
+        body: &[u16],
+        muted_errors: bool,
+    ) -> Option<Gc<SharedFunctionInstanceData>> {
+        let entries = self.entries.borrow();
+        for entry in entries.iter().rev() {
+            if entry.kind == kind
+                && entry.muted_errors == muted_errors
+                && entry.parameters.len() == parameters.len()
+                && entry.body.len() == body.len()
+                && entry.parameters.as_slice() == parameters
+                && entry.body.as_slice() == body
+                && entry.source_text == *source_text
+            {
+                return Some(entry.function_data);
+            }
+        }
+        None
+    }
+
+    pub fn insert(
+        &self,
+        kind: FunctionKind,
+        source_text: &Utf16String,
+        parameters: &[u16],
+        body: &[u16],
+        muted_errors: bool,
+        function_data: Gc<SharedFunctionInstanceData>,
+    ) {
+        if source_text.length_in_code_units() > Self::MAX_SOURCE_CODE_UNITS {
+            return;
+        }
+        let mut entries = self.entries.borrow_mut();
+        if entries.len() >= Self::MAX_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(DynamicFunctionCacheEntry {
+            kind,
+            source_text: source_text.clone(),
+            parameters: parameters.to_vec(),
+            body: body.to_vec(),
+            muted_errors,
+            function_data,
+        });
+    }
+
+    pub fn clear(&self) {
+        self.entries.borrow_mut().clear();
+    }
+
+    pub(crate) fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: Nothing mutates the cache while GC traces roots.
+        let entries = unsafe { &*self.entries.as_ptr() };
+        for entry in entries {
+            visitor.visit(entry.function_data);
+        }
+    }
+}
+
 /// Steps 18 to 25 of CreateDynamicFunction, which RustIntegration::compile_dynamic_function performs: the shared data of
 /// the function `source_text` defines, after checking its parameters and its body on their own, or the first error any
 /// of these steps reports, which CreateDynamicFunction throws as a SyntaxError. Hosts compile event handlers and
@@ -307,6 +405,14 @@ pub fn compile_dynamic_function(
     body_parse_string: &[u16],
     kind: FunctionKind,
 ) -> Result<Gc<SharedFunctionInstanceData>, ParserError> {
+    let muted_errors = vm.is_running_code_with_muted_errors();
+    if let Some(cached) =
+        vm.dynamic_function_cache()
+            .get(kind, source_text, parameters_string, body_parse_string, muted_errors)
+    {
+        return Ok(cached);
+    }
+
     let result = crate::compile::parse_dynamic_function(source_text, parameters_string, body_parse_string, kind);
     let ParsedDynamicFunction {
         description,
@@ -324,7 +430,16 @@ pub fn compile_dynamic_function(
     };
 
     let source_code = SourceCode::create_for_dynamic_code(source_url, source_text);
+    source_code.set_has_muted_errors(muted_errors);
     let function_data = SharedFunctionInstanceData::create(vm, &description, false, Some(&source_code));
     function_data.set_source_text_owner(source_text.clone());
+    vm.dynamic_function_cache().insert(
+        kind,
+        source_text,
+        parameters_string,
+        body_parse_string,
+        muted_errors,
+        function_data,
+    );
     Ok(function_data)
 }

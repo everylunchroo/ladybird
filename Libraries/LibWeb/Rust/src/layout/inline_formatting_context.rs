@@ -3055,7 +3055,7 @@ impl<'context> InlineFormattingContext<'context> {
                     .collect(),
                 static_position_markers: Vec::new(),
                 inline_box_baselines: HashMap::default(),
-                inline_box_struts: Vec::new(),
+                inline_box_struts: line_box::InlineBoxStruts::new(),
                 text_overflow_elision: None,
                 block_level_box: None,
                 uses_last_line_alignment: None,

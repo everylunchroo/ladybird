@@ -1536,6 +1536,9 @@ struct ASFResolutionContext<'a> {
     element_store: Option<&'a CustomPropertyStore>,
     element_values: Option<&'a mut FastMap<usize, RetainedStyleValueData>>,
     substitution_limit_hits: u64,
+    /// Total arbitrary-substitution-function evaluation steps taken in this resolution context,
+    /// capped to prevent exponential fallback/DAG expansion (e.g. chained `var(--x, var(--x))`).
+    substitution_steps: usize,
     function_local_scopes: Vec<FunctionLocalScope<'a>>,
     token_cache: Option<&'a mut CustomPropertyTokenCache>,
     /// Where the custom properties of the element the substitution under way looks up are noted, if anywhere.
@@ -4088,6 +4091,10 @@ fn component_contains_url(value: &ComponentValue) -> bool {
     }
 }
 
+/// Caps total substitution evaluations per property resolution so exponential `var()` fallback
+/// chains and DAG custom properties fail fast instead of hanging.
+const MAX_SUBSTITUTION_STEPS: usize = 16_384;
+
 // Step 2 of https://drafts.csswg.org/css-values-5/#substitute-arbitrary-substitution-function
 fn substitute_tokens<'a>(
     store: Option<&CustomPropertyStore>,
@@ -4097,7 +4104,8 @@ fn substitute_tokens<'a>(
     recursion_depth: u32,
 ) -> TokenResolution {
     let values = values.into();
-    if recursion_depth > MAX_SUBSTITUTION_RECURSION_DEPTH {
+    context.substitution_steps = context.substitution_steps.saturating_add(1);
+    if recursion_depth > MAX_SUBSTITUTION_RECURSION_DEPTH || context.substitution_steps > MAX_SUBSTITUTION_STEPS {
         context.substitution_limit_hits += 1;
         return TokenResolution::Invalid;
     }

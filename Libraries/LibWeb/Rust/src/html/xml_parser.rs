@@ -16,8 +16,10 @@ use encoding_rs::UTF_8;
 use libweb_html_tokenizer::entities::named_character_reference_code_points;
 use libxml_rust::tape::kind;
 
-use crate::dom::attributes::release_qualified_name;
-use crate::dom::attributes::{reserve_attributes, set_an_attribute_value};
+use crate::dom::attributes::{
+    append_an_attribute_value, release_qualified_name, reserve_attributes, set_an_attribute_value,
+};
+use crate::fast_hash::{FastMap, FastSet};
 use crate::dom::character_data::replace_data;
 use crate::dom::document::create_document;
 use crate::dom::element_factory::ElementRegistry;
@@ -117,14 +119,8 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// A namespace and the prefix that an element declares for it, none for the default namespace.
-struct NamespaceDeclaration<'a> {
-    namespace: ak::Utf16FlyString,
-    prefix: Option<&'a str>,
-}
-
 struct NamespaceStackEntry<'a> {
-    namespaces: Vec<NamespaceDeclaration<'a>>,
+    prefixes: Vec<Option<&'a str>>,
     depth: usize,
 }
 
@@ -167,6 +163,8 @@ struct XmlDocumentBuilder<'a> {
     scripting_enabled: bool,
     has_error: bool,
     namespace_stack: Vec<NamespaceStackEntry<'a>>,
+    /// Active namespace binding stack per prefix (`None` = default namespace) for O(1) lookup.
+    namespace_bindings: FastMap<Option<&'a str>, Vec<ak::Utf16FlyString>>,
     /// OPTIMIZATION: A document has few distinct names and uses each of them many times, so a name becomes an interned
     ///               string the first time a row uses it, and every later row takes another reference to it.
     names: Vec<Option<ak::Utf16FlyString>>,
@@ -207,12 +205,10 @@ impl<'a> XmlDocumentBuilder<'a> {
             return Some(crate::namespace::XML.clone());
         }
 
-        self.namespace_stack
-            .iter()
-            .rev()
-            .flat_map(|entry| entry.namespaces.iter())
-            .find(|declaration| declaration.prefix == prefix)
-            .map(|declaration| declaration.namespace.clone())
+        self.namespace_bindings
+            .get(&prefix)
+            .and_then(|stack| stack.last())
+            .cloned()
     }
 
     fn set_doctype(&mut self, main_thread: &mut MayRunScript<'_>, rows: &Rows<'a>, row: usize) {
@@ -260,23 +256,39 @@ impl<'a> XmlDocumentBuilder<'a> {
             return;
         }
 
-        let mut namespaces: Vec<NamespaceDeclaration<'a>> = Vec::new();
+        let mut prefixes: Vec<Option<&'a str>> = Vec::new();
+        let mut seen_prefixes: Option<FastSet<Option<&'a str>>> =
+            (attributes.len() > 16).then(|| FastSet::with_capacity_and_hasher(16, Default::default()));
+        let mut is_attr_value: Option<&'a str> = None;
+        let mut has_custom_element_registry_attr = false;
+        let mut has_disabled_attribute = false;
         for &(attribute_row, value) in attributes {
             let name = rows.name(attribute_row);
             if name == "xmlns" || name.starts_with("xmlns:") {
                 let prefix = name.find(':').map(|colon| &name[colon + 1..]);
-                if namespaces.iter().any(|declaration| declaration.prefix == prefix) {
+                let is_duplicate = match &mut seen_prefixes {
+                    Some(seen) => !seen.insert(prefix),
+                    None => prefixes.contains(&prefix),
+                };
+                if is_duplicate {
                     continue;
                 }
-                namespaces.push(NamespaceDeclaration {
-                    namespace: ak::Utf16FlyString::from_utf8(value),
-                    prefix,
-                });
+                self.namespace_bindings
+                    .entry(prefix)
+                    .or_default()
+                    .push(ak::Utf16FlyString::from_utf8(value));
+                prefixes.push(prefix);
+            } else if is_attr_value.is_none() && name == "is" {
+                is_attr_value = Some(value);
+            } else if name == "customelementregistry" {
+                has_custom_element_registry_attr = true;
+            } else if name == "disabled" {
+                has_disabled_attribute = true;
             }
         }
 
-        if !namespaces.is_empty() {
-            self.namespace_stack.push(NamespaceStackEntry { namespaces, depth: 1 });
+        if !prefixes.is_empty() {
+            self.namespace_stack.push(NamespaceStackEntry { prefixes, depth: 1 });
         } else {
             self.namespace_stack
                 .last_mut()
@@ -302,17 +314,11 @@ impl<'a> XmlDocumentBuilder<'a> {
         //          checkpoint. We do the same. There is no throw-on-dynamic-markup-insertion counter to increment, since
         //          document.open() and document.write() throw for an XML document anyway.
         //          https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-        let is_value = attributes
-            .iter()
-            .find(|&&(attribute_row, _)| rows.name(attribute_row) == "is")
-            .map(|&(_, value)| ak::Utf16FlyString::from_utf8(value));
+        let is_value = is_attr_value.map(ak::Utf16FlyString::from_utf8);
         // NB: An element in the HTML namespace with a customelementregistry attribute gets a null custom element
         //     registry, and keeps it null, as in creating an element for a token.
         //     https://html.spec.whatwg.org/multipage/custom-elements.html#attr-customelementregistry
-        let keep_registry_null = is_html
-            && attributes
-                .iter()
-                .any(|&(attribute_row, _)| rows.name(attribute_row) == "customelementregistry");
+        let keep_registry_null = is_html && has_custom_element_registry_attr;
         // NB: The context element of the XML fragment parsing algorithm only holds the fragment, and is discarded. So it
         //     is created without a registry, which looks up no definition that would upgrade it, and only takes the
         //     registry that the elements inside it look up once it is inserted.
@@ -341,9 +347,6 @@ impl<'a> XmlDocumentBuilder<'a> {
             push_element_queue(main_thread)
         });
 
-        let has_disabled_attribute = attributes
-            .iter()
-            .any(|&(attribute_row, _)| rows.name(attribute_row) == "disabled");
         let element = create_an_element(
             main_thread,
             self.document,
@@ -405,6 +408,14 @@ impl<'a> XmlDocumentBuilder<'a> {
         self.append_node(main_thread, open_elements, element);
 
         reserve_attributes(element, attributes.len());
+        // Track seen (namespace, local_name) pairs when an element has many attributes so we can
+        // append unique attributes directly in O(1) instead of O(n^2) linear scans in set_an_attribute_value.
+        // Only engage when the element starts with no attributes (no script-added attributes from custom element construction).
+        let mut seen_attributes: Option<FastSet<(Option<usize>, usize)>> = (attributes.len() > 16
+            && element
+                .element_core()
+                .is_some_and(|core| core.attributes().is_empty()))
+        .then(|| FastSet::with_capacity_and_hasher(attributes.len(), Default::default()));
         let xmlns_namespace = crate::namespace::XMLNS.clone();
         for &(attribute_row, value) in attributes {
             let name_string = rows.name(attribute_row);
@@ -417,7 +428,13 @@ impl<'a> XmlDocumentBuilder<'a> {
             } else if name_string.contains(':') {
                 self.namespace_for_name(name_string)
             } else {
-                set_an_attribute_value(main_thread, element, BorrowedString::of(&name), value, None, None);
+                if let Some(seen) = &mut seen_attributes
+                    && seen.insert((None, name.raw_identity()))
+                {
+                    append_an_attribute_value(main_thread, element, BorrowedString::of(&name), value, None, None);
+                } else {
+                    set_an_attribute_value(main_thread, element, BorrowedString::of(&name), value, None, None);
+                }
                 continue;
             };
             let Some(extracted) = namespace
@@ -432,7 +449,16 @@ impl<'a> XmlDocumentBuilder<'a> {
             let local_name = BorrowedString::of(parts.local_name());
             let prefix = parts.prefix().map(BorrowedString::of);
             let namespace = parts.namespace().map(BorrowedString::of);
-            set_an_attribute_value(main_thread, element, local_name, value, prefix, namespace);
+            if let Some(seen) = &mut seen_attributes
+                && seen.insert((
+                    parts.namespace().map(|ns| ns.raw_identity()),
+                    parts.local_name().raw_identity(),
+                ))
+            {
+                append_an_attribute_value(main_thread, element, local_name, value, prefix, namespace);
+            } else {
+                set_an_attribute_value(main_thread, element, local_name, value, prefix, namespace);
+            }
             release_qualified_name(main_thread, extracted);
         }
 
@@ -446,8 +472,17 @@ impl<'a> XmlDocumentBuilder<'a> {
 
         let entry = self.namespace_stack.last_mut().expect("the stack has its root entry");
         entry.depth -= 1;
-        if entry.depth == 0 {
-            self.namespace_stack.pop();
+        if entry.depth == 0
+            && let Some(popped) = self.namespace_stack.pop()
+        {
+            for prefix in popped.prefixes {
+                if let Some(stack) = self.namespace_bindings.get_mut(&prefix) {
+                    stack.pop();
+                    if stack.is_empty() {
+                        self.namespace_bindings.remove(&prefix);
+                    }
+                }
+            }
         }
 
         let element = open_elements.last();
@@ -635,9 +670,10 @@ fn parse_xml_document(
         scripting_enabled: scripting_support == XmlScriptingSupport::Enabled,
         has_error: false,
         namespace_stack: vec![NamespaceStackEntry {
-            namespaces: Vec::new(),
+            prefixes: Vec::new(),
             depth: 1,
         }],
+        namespace_bindings: FastMap::default(),
         names: vec![None; parsed.names.len()],
         context_registry,
     };

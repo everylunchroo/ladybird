@@ -1206,6 +1206,26 @@ pub(super) fn qualified_name_to_set(element: NodeRef, qualified_name: &ak::Utf16
     qualified_name.to_ascii_lowercase()
 }
 
+/// Appends a new attribute when the caller already knows no attribute with the same
+/// `(namespace_uri, local_name)` exists on `element` (e.g. XML parser bulk insertion).
+pub(crate) fn append_an_attribute_value(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    local_name: BorrowedString<'_>,
+    value: ak::Utf16String,
+    prefix: Option<BorrowedString<'_>>,
+    namespace_uri: Option<BorrowedString<'_>>,
+) {
+    append_an_attribute_with_interned_name(
+        main_thread,
+        element,
+        &fly_string_of(local_name),
+        prefix.map(fly_string_of).as_ref(),
+        namespace_uri.map(fly_string_of).as_ref(),
+        value,
+    );
+}
+
 /// "Set an attribute value". `local_name`, `prefix` and `namespace_uri` are interned strings.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
 pub(crate) fn set_an_attribute_value(

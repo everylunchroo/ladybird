@@ -318,13 +318,65 @@ fn replace_data_with_the_empty_string(
     }
 }
 
-/// The child of `ancestor` that is an inclusive ancestor of `node`, which `ancestor` is an ancestor of.
-fn child_that_is_an_inclusive_ancestor_of<'a>(ancestor: Node<'a>, node: Node<'a>) -> Node<'a> {
-    let mut child = node;
-    while child.parent() != Some(ancestor) {
-        child = child.parent().expect("a descendant has a parent");
+/// The ancestor depth of `node` (0 for a root node).
+fn node_depth(mut node: Node<'_>) -> usize {
+    let mut depth = 0;
+    while let Some(parent) = node.parent() {
+        depth += 1;
+        node = parent;
     }
-    child
+    depth
+}
+
+/// Computes the common ancestor of `start_node` and `end_node` along with the direct children of
+/// that common ancestor that are inclusive ancestors of `start_node` and `end_node` (if distinct
+/// from the common ancestor), in O(depth) time instead of O(depth^2).
+fn common_ancestor_and_children<'a>(
+    start_node: Node<'a>,
+    end_node: Node<'a>,
+) -> (Node<'a>, Option<Node<'a>>, Option<Node<'a>>) {
+    if start_node == end_node {
+        return (start_node, None, None);
+    }
+
+    let mut start_depth = node_depth(start_node);
+    let mut end_depth = node_depth(end_node);
+    let mut start_cursor = start_node;
+    let mut end_cursor = end_node;
+    let mut start_child = None;
+    let mut end_child = None;
+
+    while start_depth > end_depth {
+        start_child = Some(start_cursor);
+        start_cursor = start_cursor
+            .parent()
+            .expect("a node with positive depth has a parent");
+        start_depth -= 1;
+    }
+    while end_depth > start_depth {
+        end_child = Some(end_cursor);
+        end_cursor = end_cursor
+            .parent()
+            .expect("a node with positive depth has a parent");
+        end_depth -= 1;
+    }
+
+    if start_cursor == end_cursor {
+        return (start_cursor, start_child, end_child);
+    }
+
+    while start_cursor != end_cursor {
+        start_child = Some(start_cursor);
+        end_child = Some(end_cursor);
+        start_cursor = start_cursor
+            .parent()
+            .expect("a range's start node and end node share a root");
+        end_cursor = end_cursor
+            .parent()
+            .expect("a range's start node and end node share a root");
+    }
+
+    (start_cursor, start_child, end_child)
 }
 
 /// The children of the common ancestor of a range that extracting and cloning the contents act on, see
@@ -351,30 +403,15 @@ fn find_children(
     let original_end_node = original_end_node.read(main_thread);
 
     // 5. Let commonAncestor be the result of getting the common ancestor of range.
-    // https://dom.spec.whatwg.org/#get-the-common-ancestor
-    let mut common_ancestor = original_start_node;
-    while !common_ancestor.is_inclusive_ancestor_of(original_end_node) {
-        common_ancestor = common_ancestor
-            .parent()
-            .expect("a range's start node and end node share a root");
-    }
-
     // 6. Let firstPartiallyContainedChild be null.
     // 7. If originalStartNode is not an inclusive ancestor of originalEndNode, then set firstPartiallyContainedChild to
     //    the first child of commonAncestor that is partially contained in range.
-    // OPTIMIZATION: That is the child of commonAncestor that is an inclusive ancestor of originalStartNode, as no other
-    //               child is an inclusive ancestor of the start node, and only one that comes after it can be one of
-    //               the end node. And originalStartNode is an inclusive ancestor of originalEndNode exactly where it is
-    //               commonAncestor.
-    let first_partially_contained_child = (original_start_node != common_ancestor)
-        .then(|| child_that_is_an_inclusive_ancestor_of(common_ancestor, original_start_node));
-
     // 8. Let lastPartiallyContainedChild be null.
     // 9. If originalEndNode is not an inclusive ancestor of originalStartNode, then set lastPartiallyContainedChild to
     //    the last child of commonAncestor that is partially contained in range.
-    // OPTIMIZATION: As above, that is the child of commonAncestor that is an inclusive ancestor of originalEndNode.
-    let last_partially_contained_child = (original_end_node != common_ancestor)
-        .then(|| child_that_is_an_inclusive_ancestor_of(common_ancestor, original_end_node));
+    // OPTIMIZATION: Find the common ancestor and both boundary children in a single O(depth) lockstep walk.
+    let (common_ancestor, first_partially_contained_child, last_partially_contained_child) =
+        common_ancestor_and_children(original_start_node, original_end_node);
 
     // 10. Let containedChildren be a list of all children of commonAncestor that are contained in range, in tree order.
     // OPTIMIZATION: Those are the children between the boundary points, after the first partially contained child, or
@@ -423,29 +460,13 @@ fn new_boundary_point(
     // 12. Let newNode and newOffset be null.
     // 13. If originalStartNode is an inclusive ancestor of originalEndNode, then set newNode to originalStartNode and
     //     newOffset to originalStartOffset.
-    if start_node.is_inclusive_ancestor_of(end_node) {
+    // 14. Otherwise, referenceNode is the child of the common ancestor that is an inclusive ancestor of
+    //     originalStartNode, newNode is that common ancestor, and newOffset is referenceNode's index + 1.
+    let (common_ancestor, first_partially_contained_child, _) = common_ancestor_and_children(start_node, end_node);
+    let Some(reference_node) = first_partially_contained_child else {
         return (original_start_node, original_start_offset);
-    }
-
-    // 14. Otherwise:
-    //     1. Let referenceNode be originalStartNode.
-    let mut reference_node = start_node;
-
-    //     2. While referenceNode’s parent is non-null and is not an inclusive ancestor of originalEndNode: set
-    //        referenceNode to its parent.
-    while let Some(parent) = reference_node.parent()
-        && !parent.is_inclusive_ancestor_of(end_node)
-    {
-        reference_node = parent;
-    }
-
-    //     3. Set newNode to the parent of referenceNode, and newOffset to referenceNode’s index + 1.
-    //        NOTE: If referenceNode’s parent is null, it would be the root of range. And then it would be an inclusive
-    //              ancestor of originalEndNode and we could not reach this point.
-    let new_node = reference_node
-        .parent()
-        .expect("the root of a range is an inclusive ancestor of its end node");
-    (NodeRef::from(new_node), offset(reference_node.index() + 1))
+    };
+    (NodeRef::from(common_ancestor), offset(reference_node.index() + 1))
 }
 
 /// https://dom.spec.whatwg.org/#concept-range-extract
@@ -802,15 +823,22 @@ fn push_nodes_to_remove(
             .nth(end_offset as usize)
             .or_else(|| end_node.next_after_subtree(root)),
     };
+    let mut end_ancestors = crate::fast_hash::FastSet::default();
+    let mut ancestor = Some(end_node);
+    while let Some(current_ancestor) = ancestor {
+        end_ancestors.insert(NodeRef::from(current_ancestor));
+        ancestor = current_ancestor.parent();
+    }
     let mut node = first_node;
     while let Some(current) = node
         && Some(current) != past_last_node
     {
-        if current == start_node || current.is_inclusive_ancestor_of(end_node) {
+        let current_ref = NodeRef::from(current);
+        if current == start_node || end_ancestors.contains(&current_ref) {
             node = current.next_in_tree_order();
             continue;
         }
-        list.push(NodeRef::from(current));
+        list.push(current_ref);
         node = current.next_after_subtree(root);
     }
 }

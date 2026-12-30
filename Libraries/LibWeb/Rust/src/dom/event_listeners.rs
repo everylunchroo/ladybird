@@ -437,20 +437,7 @@ unsafe extern "C" {
     fn web_page_update_needs_beforeunload_check(document: RawNodeRef);
 }
 
-fn invalidate_compositor_wheel_event_listener_state(
-    main_thread: &mut MainThread<'_>,
-    target: EventTargetRef,
-    document: NodeRef,
-) {
-    if let Some(node) = target.as_node() {
-        // The document remembers that a blocking listener lives in it, so that a node arriving
-        // under this one later derives the state it inherits.
-        document
-            .document_core()
-            .add_flags(DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER);
-        blocking_wheel_handlers::update_state_for_subtree(main_thread, node);
-        set_needs_repaint_and_hit_test(main_thread, node);
-    }
+pub(super) fn notify_connected_blocking_wheel_state_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     // SAFETY: The document is live.
     unsafe { web_page_invalidate_compositor_wheel_event_listener_state(document) };
     // The compositor holds back wheel steps until it gets a display list recorded after this. So, ask for one here: a
@@ -470,6 +457,32 @@ fn document_of_event_target(target: EventTargetRef) -> Option<NodeRef> {
     } else {
         target.as_node().map(NodeRef::document)
     }
+}
+
+fn invalidate_compositor_wheel_event_listener_state(
+    main_thread: &mut MainThread<'_>,
+    target: EventTargetRef,
+    document: NodeRef,
+    added: bool,
+) {
+    if let Some(node) = target.as_node() {
+        // The document remembers that a blocking listener lives in it, so that a node arriving
+        // under this one later derives the state it inherits.
+        if added {
+            document
+                .document_core()
+                .add_flags(DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER);
+        }
+        // Adding or removing wheel listeners on a detached node cannot affect hit-testing or
+        // compositor scrolling until the node is connected, when derive_state_after_tree_change
+        // updates its subtree and notifies the compositor.
+        if !node.is_connected() {
+            return;
+        }
+        blocking_wheel_handlers::update_state_for_subtree(main_thread, node);
+        set_needs_repaint_and_hit_test(main_thread, node);
+    }
+    notify_connected_blocking_wheel_state_changed(main_thread, document);
 }
 
 /// Runs no script.
@@ -499,7 +512,7 @@ pub(super) fn event_listener_list_changed(
             keyboard_scroll::keyboard_listeners_changed(document, target);
         }
         fly_string_raw!("wheel") | fly_string_raw!("mousewheel") if fields.passive() != Some(true) => {
-            invalidate_compositor_wheel_event_listener_state(main_thread, target, document);
+            invalidate_compositor_wheel_event_listener_state(main_thread, target, document, added);
         }
         fly_string_raw!("animationcancel")
         | fly_string_raw!("animationend")

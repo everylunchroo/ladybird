@@ -489,6 +489,17 @@ pub(super) fn removing_steps(
 
     removed_node.core().set_is_connected(false);
     removed_node.core().set_in_editable_subtree(false);
+    if removed_node
+        .cpp_flags()
+        .has(super::node_core::CPP_NODE_INSIDE_BLOCKING_WHEEL_EVENT_HANDLER)
+    {
+        removed_node
+            .cpp_flags()
+            .set(super::node_core::CPP_NODE_INSIDE_BLOCKING_WHEEL_EVENT_HANDLER, false);
+        if old_root.is_connected() {
+            super::event_listeners::notify_connected_blocking_wheel_state_changed(main_thread, old_ancestor.document());
+        }
+    }
 
     // The nodes of a shadow tree count the versions of their tree on the document while they are connected, and on their
     // shadow root otherwise. The shadow root has missed every change made in the meantime, so it starts over.

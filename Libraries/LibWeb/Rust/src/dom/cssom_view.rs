@@ -55,7 +55,7 @@ use crate::dom::node_core::NodeType;
 use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::{NodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::dom::promise::{self, PromiseRef};
-use crate::dom::range::{RangeCell, range_boundary_points, range_contains_node};
+use crate::dom::range::{RangeCell, range_boundary_points};
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::dom::scroll_hooks::{self, CompositorScrollRequest, ScrollBehavior};
 use crate::html::html_image_element::images_did_set_viewport_rect;
@@ -1688,6 +1688,30 @@ fn range_client_rects(main_thread: &mut MayRunScript<'_>, range: &RangeCell) -> 
     let (start_node, stop_node) =
         first_and_stop_node_of_range((start_container, start_offset), (end_container, end_offset));
 
+    // Precompute the inclusive ancestors of both range boundary containers once in O(depth).
+    // Every node visited in `[start_node, stop_node)` of a non-collapsed range with a common
+    // root is fully contained in the range iff it is not an inclusive ancestor of either boundary
+    // container, avoiding O(n) sibling-index walks inside `range_contains_node` per element.
+    let range_may_contain_nodes = start_container.root() == end_container.root()
+        && (start_container != end_container || start_offset != end_offset);
+    let mut partial_ancestors = crate::fast_hash::FastSet::default();
+    if range_may_contain_nodes {
+        let mut ancestor = Some(start_container);
+        while let Some(current_ancestor) = ancestor {
+            if !partial_ancestors.insert(current_ancestor) {
+                break;
+            }
+            ancestor = current_ancestor.parent();
+        }
+        let mut ancestor = Some(end_container);
+        while let Some(current_ancestor) = ancestor {
+            if !partial_ancestors.insert(current_ancestor) {
+                break;
+            }
+            ancestor = current_ancestor.parent();
+        }
+    }
+
     let mut node = start_node;
     while let Some(current) = node.filter(|&node| Some(node) != stop_node) {
         node = next_in_pre_order(current);
@@ -1704,7 +1728,7 @@ fn range_client_rects(main_thread: &mut MayRunScript<'_>, range: &RangeCell) -> 
         if current.is_element() {
             // 1. For each element selected by the range, whose parent is not selected by the range, include the border
             //    areas returned by invoking getClientRects() on the element.
-            let contains = |node: NodeRef| range_contains_node(main_thread, range, node.read(main_thread));
+            let contains = |node: NodeRef| range_may_contain_nodes && !partial_ancestors.contains(&node);
             let is_outermost_contained = contains(current) && current.parent().is_none_or(|parent| !contains(parent));
             if is_outermost_contained {
                 rects.extend(client_rects_of(main_thread, current).into_iter().map(ClientRect::of));

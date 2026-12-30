@@ -67,6 +67,99 @@ pub(crate) struct InlineBoxStrut {
     pub(crate) inline_offset: CssPixels,
 }
 
+/// Ordered list of inline box struts on a line with a lazy hash index so lines containing many
+/// empty inline boxes stay O(1) per lookup instead of O(n^2).
+#[derive(Clone, Default)]
+pub(crate) struct InlineBoxStruts {
+    entries: Vec<InlineBoxStrut>,
+    index_by_box: Option<Box<crate::fast_hash::FastMap<Node, usize>>>,
+}
+
+impl PartialEq for InlineBoxStruts {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl std::ops::Deref for InlineBoxStruts {
+    type Target = [InlineBoxStrut];
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for InlineBoxStruts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a InlineBoxStruts {
+    type Item = &'a InlineBoxStrut;
+    type IntoIter = std::slice::Iter<'a, InlineBoxStrut>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut InlineBoxStruts {
+    type Item = &'a mut InlineBoxStrut;
+    type IntoIter = std::slice::IterMut<'a, InlineBoxStrut>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter_mut()
+    }
+}
+
+impl InlineBoxStruts {
+    const HASH_INDEX_THRESHOLD: usize = 8;
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn index_of(&self, box_: Node) -> Option<usize> {
+        if let Some(index_by_box) = &self.index_by_box {
+            return index_by_box.get(&box_).copied();
+        }
+        self.entries.iter().position(|strut| strut.box_ == box_)
+    }
+
+    pub(crate) fn contains(&self, box_: Node) -> bool {
+        self.index_of(box_).is_some()
+    }
+
+    pub(crate) fn push_if_absent(&mut self, box_: Node, inline_offset: CssPixels) {
+        if self.index_of(box_).is_some() {
+            return;
+        }
+        self.push_unchecked(InlineBoxStrut { box_, inline_offset });
+    }
+
+    pub(crate) fn upsert(&mut self, box_: Node, inline_offset: CssPixels) {
+        if let Some(index) = self.index_of(box_) {
+            self.entries[index].inline_offset = inline_offset;
+            return;
+        }
+        self.push_unchecked(InlineBoxStrut { box_, inline_offset });
+    }
+
+    fn push_unchecked(&mut self, strut: InlineBoxStrut) {
+        let index = self.entries.len();
+        let box_ = strut.box_;
+        self.entries.push(strut);
+        if let Some(index_by_box) = &mut self.index_by_box {
+            index_by_box.insert(box_, index);
+        } else if self.entries.len() >= Self::HASH_INDEX_THRESHOLD {
+            let mut map = crate::fast_hash::FastMap::default();
+            map.reserve(self.entries.len());
+            for (entry_index, entry) in self.entries.iter().enumerate() {
+                map.insert(entry.box_, entry_index);
+            }
+            self.index_by_box = Some(Box::new(map));
+        }
+    }
+}
+
 /// What text-overflow elided from the end of a line.
 #[derive(Clone, PartialEq)]
 pub(crate) struct TextOverflowElision {
@@ -119,7 +212,7 @@ pub(crate) struct LineBoxData {
     /// belongs to takes part in the height and alignment of the line box by its strut (a box as wide as nothing, with
     /// its font and line height) — but only where the line holds content or ends in a forced break.
     /// https://drafts.csswg.org/css-inline-3/#invisible-line-boxes
-    pub(crate) inline_box_struts: Vec<InlineBoxStrut>,
+    pub(crate) inline_box_struts: InlineBoxStruts,
     pub(crate) text_overflow_elision: Option<TextOverflowElision>,
     /// The block-level box the line holds, where the line is interrupted for one.
     pub(crate) block_level_box: Option<BlockLevelBoxOnLine>,
@@ -191,7 +284,7 @@ impl LineBoxData {
             fragments: Vec::new(),
             static_position_markers: Vec::new(),
             inline_box_baselines: HashMap::default(),
-            inline_box_struts: Vec::new(),
+            inline_box_struts: InlineBoxStruts::new(),
             text_overflow_elision: None,
             block_level_box: None,
             uses_last_line_alignment: None,
@@ -588,13 +681,8 @@ impl LineBoxData {
 
     /// Puts `box_` on the line, with its content beginning `leading_edges` past the content the line holds so far.
     pub(crate) fn add_inline_box_strut(&mut self, box_: Node, leading_edges: CssPixels) {
-        if self.inline_box_struts.iter().any(|strut| strut.box_ == box_) {
-            return;
-        }
-        self.inline_box_struts.push(InlineBoxStrut {
-            box_,
-            inline_offset: self.record.inline_length + leading_edges,
-        });
+        let inline_offset = self.record.inline_length + leading_edges;
+        self.inline_box_struts.push_if_absent(box_, inline_offset);
     }
 
     /// Whether the struts of the inline boxes on the line count, which they don't on a line with nothing else on it.

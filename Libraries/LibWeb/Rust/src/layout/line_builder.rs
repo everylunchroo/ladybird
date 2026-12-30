@@ -55,10 +55,65 @@ struct LineRelativeAlignedSubtree {
     sizes_line_box: bool,
 }
 
+/// Collection of `LineRelativeAlignedSubtree` entries with a lazy hash index so lines with many
+/// `vertical-align: top`/`bottom` inline boxes stay O(1) per lookup instead of O(n^2).
+#[derive(Default)]
+struct LineRelativeAlignedSubtrees {
+    entries: Vec<LineRelativeAlignedSubtree>,
+    index_by_root: Option<Box<crate::fast_hash::FastMap<Node, usize>>>,
+}
+
+impl LineRelativeAlignedSubtrees {
+    const HASH_INDEX_THRESHOLD: usize = 8;
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn index_of(&self, root: Node) -> Option<usize> {
+        if let Some(index_by_root) = &self.index_by_root {
+            return index_by_root.get(&root).copied();
+        }
+        self.entries.iter().position(|subtree| subtree.root == root)
+    }
+
+    fn get(&self, root: Node) -> Option<&LineRelativeAlignedSubtree> {
+        self.index_of(root).map(|index| &self.entries[index])
+    }
+
+    fn get_mut(&mut self, root: Node) -> Option<&mut LineRelativeAlignedSubtree> {
+        self.index_of(root).map(|index| &mut self.entries[index])
+    }
+
+    fn push(&mut self, subtree: LineRelativeAlignedSubtree) {
+        let index = self.entries.len();
+        let root = subtree.root;
+        self.entries.push(subtree);
+        if let Some(index_by_root) = &mut self.index_by_root {
+            index_by_root.insert(root, index);
+        } else if self.entries.len() >= Self::HASH_INDEX_THRESHOLD {
+            let mut map = crate::fast_hash::FastMap::default();
+            map.reserve(self.entries.len());
+            for (entry_index, entry) in self.entries.iter().enumerate() {
+                map.insert(entry.root, entry_index);
+            }
+            self.index_by_root = Some(Box::new(map));
+        }
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, LineRelativeAlignedSubtree> {
+        self.entries.iter()
+    }
+
+    fn iter_mut(&mut self) -> std::slice::IterMut<'_, LineRelativeAlignedSubtree> {
+        self.entries.iter_mut()
+    }
+}
+
 /// Extends the aligned subtree whose root and alignment `subtree` names to hold `start..end`, or the line box
 /// `earliest..latest` where the box is in no aligned subtree.
 fn extend_aligned_subtree_or_line_box(
-    aligned_subtrees: &mut Vec<LineRelativeAlignedSubtree>,
+    aligned_subtrees: &mut LineRelativeAlignedSubtrees,
     (earliest, latest): (&mut CssPixels, &mut CssPixels),
     subtree: Option<(Node, u8)>,
     (start, end): (CssPixels, CssPixels),
@@ -68,7 +123,7 @@ fn extend_aligned_subtree_or_line_box(
         *latest = (*latest).max(end);
         return;
     };
-    match aligned_subtrees.iter_mut().find(|subtree| subtree.root == root) {
+    match aligned_subtrees.get_mut(root) {
         Some(subtree) if subtree.sizes_line_box => {
             subtree.block_start = subtree.block_start.min(start);
             subtree.block_end = subtree.block_end.max(end);
@@ -93,11 +148,11 @@ fn extend_aligned_subtree_or_line_box(
 /// names, without letting the box size that subtree or the line box: It moves with the boxes of the subtree that do,
 /// or on its own where there are none.
 fn place_displaced_box_in_aligned_subtree(
-    aligned_subtrees: &mut Vec<LineRelativeAlignedSubtree>,
+    aligned_subtrees: &mut LineRelativeAlignedSubtrees,
     (root, alignment): (Node, u8),
     (start, end): (CssPixels, CssPixels),
 ) {
-    match aligned_subtrees.iter_mut().find(|subtree| subtree.root == root) {
+    match aligned_subtrees.get_mut(root) {
         Some(subtree) if subtree.sizes_line_box => {}
         Some(subtree) => {
             subtree.block_start = subtree.block_start.min(start);
@@ -119,7 +174,7 @@ struct LineAlignment {
     latest: CssPixels,
     line_box_baseline: CssPixels,
     has_line_relative_aligned_subtree: bool,
-    aligned_subtrees: Vec<LineRelativeAlignedSubtree>,
+    aligned_subtrees: LineRelativeAlignedSubtrees,
     first_unshifted_text_baseline: Option<CssPixels>,
 }
 
@@ -1368,21 +1423,12 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     /// stays there.
     pub(crate) fn add_strut_of_empty_inline_box(&mut self, box_: Node, leading_edges: CssPixels) {
         let line_index = self.ensure_last_line_index();
-        if line_index > 0
-            && self
-                .line(line_index - 1)
-                .inline_box_struts
-                .iter()
-                .any(|strut| strut.box_ == box_)
-        {
+        if line_index > 0 && self.line(line_index - 1).inline_box_struts.contains(box_) {
             return;
         }
         let mut line = self.line_mut(line_index);
         let inline_offset = line.inline_length + leading_edges;
-        match line.inline_box_struts.iter_mut().find(|strut| strut.box_ == box_) {
-            Some(strut) => strut.inline_offset = inline_offset,
-            None => line.add_inline_box_strut(box_, leading_edges),
-        }
+        line.inline_box_struts.upsert(box_, inline_offset);
     }
 
     /// Puts the inline boxes that `node` is inside on the current line, for the line to take the strut of each one
@@ -1714,7 +1760,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     fn subtree_shift_for_box(
         &self,
         box_: Node,
-        aligned_subtrees: &[LineRelativeAlignedSubtree],
+        aligned_subtrees: &LineRelativeAlignedSubtrees,
         normal_subtree_shift: CssPixels,
     ) -> CssPixels {
         self.line_relative_aligned_subtree_root(box_)
@@ -2439,7 +2485,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         } else {
             CssPixels::default()
         } - text_box_trim_start;
-        for subtree in &mut aligned_subtrees {
+        for subtree in aligned_subtrees.iter_mut() {
             subtree.shift = if subtree.alignment == vertical_align::TOP {
                 self.current_block_offset - subtree.block_start
             } else {
@@ -2742,7 +2788,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
                     latest: earliest + above + below,
                     line_box_baseline: above,
                     has_line_relative_aligned_subtree: false,
-                    aligned_subtrees: Vec::new(),
+                    aligned_subtrees: LineRelativeAlignedSubtrees::new(),
                     first_unshifted_text_baseline: has_unshifted_text.then_some(above),
                 });
             }
@@ -2755,7 +2801,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             latest,
             line_box_baseline,
             has_line_relative_aligned_subtree: false,
-            aligned_subtrees: Vec::new(),
+            aligned_subtrees: LineRelativeAlignedSubtrees::new(),
             first_unshifted_text_baseline: Some(baseline - earliest),
         })
     }
@@ -2851,7 +2897,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             latest: baseline + below,
             line_box_baseline: above,
             has_line_relative_aligned_subtree: false,
-            aligned_subtrees: Vec::new(),
+            aligned_subtrees: LineRelativeAlignedSubtrees::new(),
             first_unshifted_text_baseline: has_text.then_some(above),
         })
     }
@@ -3039,7 +3085,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             earliest = earliest.min(dominant_baseline - marker_line.ascent);
             latest = latest.max(dominant_baseline + marker_line.descent);
         }
-        let mut aligned_subtrees: Vec<LineRelativeAlignedSubtree> = Vec::new();
+        let mut aligned_subtrees = LineRelativeAlignedSubtrees::new();
         let mut first_unshifted_text_baseline: Option<CssPixels> = None;
         let current_block_offset = self.current_block_offset;
         let mut inline_box_alignments: Vec<InlineBoxAlignment> = Vec::new();
@@ -3467,11 +3513,8 @@ fn line_relative_alignment(style: StyleValues) -> Option<u8> {
 
 // Returns None for a root with no fragment on this line, which happens when its inline box is fragmented across
 // lines; such a line only holds content that moves with the rest of the line box.
-fn aligned_subtree_shift(subtrees: &[LineRelativeAlignedSubtree], root: Node) -> Option<CssPixels> {
-    subtrees
-        .iter()
-        .find(|subtree| subtree.root == root)
-        .map(|subtree| subtree.shift)
+fn aligned_subtree_shift(subtrees: &LineRelativeAlignedSubtrees, root: Node) -> Option<CssPixels> {
+    subtrees.get(root).map(|subtree| subtree.shift)
 }
 
 /// Positions the box for values of vertical-align that only shift its

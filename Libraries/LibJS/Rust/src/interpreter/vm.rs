@@ -690,6 +690,7 @@ pub struct Vm {
     json_parse_cache: JsonParseCache,
     regex_cache: RegexCache,
     json_stringify_cache: JsonStringifyCache,
+    dynamic_function_cache: crate::runtime::function_constructor::DynamicFunctionCache,
     empty_string: OnceCell<Gc<PrimitiveString>>,
     empty_realm: OnceCell<Gc<Realm>>,
     error_data_cell_without_frames: OnceCell<Gc<ErrorDataCell>>,
@@ -895,6 +896,7 @@ impl Vm {
             json_parse_cache: JsonParseCache::default(),
             regex_cache: RegexCache::default(),
             json_stringify_cache: JsonStringifyCache::new(),
+            dynamic_function_cache: crate::runtime::function_constructor::DynamicFunctionCache::new(),
             empty_string: OnceCell::new(),
             empty_realm: OnceCell::new(),
             error_data_cell_without_frames: OnceCell::new(),
@@ -1537,6 +1539,7 @@ impl Vm {
         self.single_latin1_character_strings.trace(visitor);
         self.json_parse_cache.trace(visitor);
         self.json_stringify_cache.trace(visitor);
+        self.dynamic_function_cache.trace(visitor);
         self.cached_strings.trace(visitor);
         self.well_known_symbols.trace(visitor);
         self.interrupt_exception.trace(visitor);
@@ -2678,6 +2681,10 @@ impl Vm {
         &self.json_stringify_cache
     }
 
+    pub fn dynamic_function_cache(&self) -> &crate::runtime::function_constructor::DynamicFunctionCache {
+        &self.dynamic_function_cache
+    }
+
     pub fn cached_strings(&self) -> &CachedStrings {
         self.cached_strings.get().expect("the VM allocates the cached strings")
     }
@@ -3009,6 +3016,7 @@ impl Drop for Vm {
         // So do these caches of shapes. A weak reference that outlives the heap also keeps its weak block allocated.
         self.json_parse_cache = JsonParseCache::default();
         self.json_stringify_cache = JsonStringifyCache::new();
+        self.dynamic_function_cache.clear();
         // Compile jobs that are still running are abandoned; their results are dropped when they finish.
         self.jit.abandon_compile_jobs();
         // The heap's final collection destroys every cell, so it has to happen while the rest of the VM exists.
@@ -3054,6 +3062,7 @@ unsafe extern "C" fn sweep(context: *mut c_void) {
     if vm.heap.get().is_some_and(Heap::is_returning_memory_to_system) {
         crate::source_text::park_all_source_texts();
         vm.regex_cache.clear();
+        vm.dynamic_function_cache.clear();
         vm.json_parse_cache.release_idle_memory();
         ak::release_idle_thread_memory();
     } else {

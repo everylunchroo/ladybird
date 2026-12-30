@@ -854,6 +854,27 @@ struct BiquadFilterState {
     y2: f64,
 }
 
+impl BiquadFilterState {
+    // Flush subnormal/negligible IIR tail values to zero so silent subgraphs stop running per quantum.
+    const SILENCE_THRESHOLD: f64 = 1e-20;
+
+    fn flush_denormals_and_check_active(&mut self) -> bool {
+        if self.x1.abs() < Self::SILENCE_THRESHOLD {
+            self.x1 = 0.;
+        }
+        if self.x2.abs() < Self::SILENCE_THRESHOLD {
+            self.x2 = 0.;
+        }
+        if self.y1.abs() < Self::SILENCE_THRESHOLD {
+            self.y1 = 0.;
+        }
+        if self.y2.abs() < Self::SILENCE_THRESHOLD {
+            self.y2 = 0.;
+        }
+        self.x1 != 0. || self.x2 != 0. || self.y1 != 0. || self.y2 != 0.
+    }
+}
+
 // https://webaudio.github.io/web-audio-api/#BiquadFilterNode
 struct BiquadFilterRenderNode {
     frequency: Arc<RenderAudioParam>,
@@ -866,6 +887,7 @@ struct BiquadFilterRenderNode {
     gain_values: Vec<f32>,
     r#type: BiquadFilterType,
     filter_states: Vec<BiquadFilterState>,
+    has_active_tail: bool,
 }
 
 impl NodeProcessor for BiquadFilterRenderNode {
@@ -882,6 +904,10 @@ impl NodeProcessor for BiquadFilterRenderNode {
         callback(&self.gain);
     }
 
+    fn has_tail_remaining(&self) -> bool {
+        self.has_active_tail
+    }
+
     unsafe fn process(&mut self, data: &RenderNodeData, graph: &RenderGraph, context: &RenderContext) {
         unsafe {
             let input = BusRef(data.pull_input(graph, context, 0).cast_mut());
@@ -889,6 +915,14 @@ impl NodeProcessor for BiquadFilterRenderNode {
             self.detune.compute(graph, context, &mut self.detune_values);
             self.q.compute(graph, context, &mut self.q_values);
             self.gain.compute(graph, context, &mut self.gain_values);
+            let filter_output = BusRef(data.output(0));
+            filter_output.set_channel_count(input.channel_count());
+
+            if !self.has_active_tail && input.is_silent() {
+                filter_output.zero();
+                return;
+            }
+
             if self.filter_states.len() != input.channel_count() {
                 self.filter_states
                     .resize_with(input.channel_count(), BiquadFilterState::default);
@@ -911,8 +945,6 @@ impl NodeProcessor for BiquadFilterRenderNode {
                     || self.q_values[frame] != self.q_values[frame - 1]
                     || self.gain_values[frame] != self.gain_values[frame - 1]
             };
-            let filter_output = BusRef(data.output(0));
-            filter_output.set_channel_count(input.channel_count());
 
             // AD-HOC: The coefficients are recomputed whenever the computed parameter values change, so a-rate automation is
             //         applied with per-frame resolution while k-rate parameters use a single set of coefficients for the
@@ -935,6 +967,11 @@ impl NodeProcessor for BiquadFilterRenderNode {
                     filter_output.channel_mut(channel_index)[frame] = y as f32;
                 }
             }
+
+            self.has_active_tail = self
+                .filter_states
+                .iter_mut()
+                .any(BiquadFilterState::flush_denormals_and_check_active);
         }
     }
 }
@@ -2027,6 +2064,7 @@ pub fn create_biquad_filter_render_node(
             gain_values: vec![0.; quantum_size],
             r#type: BiquadFilterType::Lowpass,
             filter_states: Vec::with_capacity(MAX_NUMBER_OF_CHANNELS),
+            has_active_tail: false,
         },
     )
 }

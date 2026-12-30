@@ -998,25 +998,13 @@ impl LayoutNodeArena {
         link: &'a FragmentLink,
         fragment_index: u32,
     ) -> impl Iterator<Item = &'a FragmentLink> {
-        let holder_fragment = self
-            .committed_link_holder(node)
-            .map(|(holder, _)| holder)
-            .filter(|&holder| self.slot_is_live(holder))
-            .and_then(|holder| {
-                self.paintable_rows
-                    .committed_fragment_link(holder.slot_index(), holder.generation())
-            })
-            .map(|holder_link| &holder_link.fragment)
-            .filter(|holder_fragment| holder_fragment.outer_links != OuterLinks::None);
+        // Every link whose containing block is `node` and which is held beside `node` in a shared
+        // holder fragment (neither a child of `node` nor a child of a child of `node`) is already
+        // indexed in `links_held_apart_from_their_containing_blocks` during layout commit. Avoid
+        // scanning all siblings in `holder_fragment.children`, which is O(n^2) for large tables.
         let held_apart = self.links_held_apart_from_their_containing_blocks.held_apart_from(node);
-        let links_held_beside = holder_fragment
-            .into_iter()
-            .flat_map(|holder_fragment| holder_fragment.children.iter())
-            .filter(move |held| held.placement.containing_block == node)
-            .map(|held| held.fragment.node);
         let candidates = contained_links(&link.fragment)
             .map(|contained_link| contained_link.fragment.node)
-            .chain(links_held_beside)
             .chain(held_apart.iter().copied());
         let mut met = crate::fast_hash::FastSet::default();
         candidates

@@ -139,7 +139,21 @@ struct StepState {
     source_range: Option<SourceRange>,
 }
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static NEXT_DEBUGGER_ID: AtomicU32 = AtomicU32::new(1);
+
+fn next_debugger_id() -> u32 {
+    loop {
+        let id = NEXT_DEBUGGER_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 pub struct Debugger {
+    id: u32,
     pause_callback: RefCell<Option<PauseCallback>>,
     /// GC::WeakHashSet<Executable>, by the identity of each executable, which moves do not change. The VM forgets the
     /// ones that die after each collection, and a collection that moves an executable rewrites its entry.
@@ -190,6 +204,7 @@ impl Default for Debugger {
 impl Debugger {
     pub fn new() -> Self {
         Self {
+            id: next_debugger_id(),
             pause_callback: RefCell::new(None),
             executables: RefCell::new(ExecutableSet::default()),
             breakpoints: RefCell::new(Vec::new()),
@@ -691,10 +706,18 @@ impl Debugger {
     }
 
     pub fn register_executable(&self, executable: Gc<Executable>) {
+        if executable.registered_debugger_id() == self.id {
+            return;
+        }
+        executable.set_registered_debugger_id(self.id);
         if !self.executables.borrow_mut().insert(executable) {
             return;
         }
-        for breakpoint in self.breakpoints.borrow().iter() {
+        let breakpoints = self.breakpoints.borrow();
+        if breakpoints.is_empty() {
+            return;
+        }
+        for breakpoint in breakpoints.iter() {
             self.resolve_breakpoint_in_executable(breakpoint, &executable);
         }
     }

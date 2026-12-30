@@ -831,6 +831,36 @@ fn glyph_size_along(metrics: &GlyphMetrics, axis: StretchAxis) -> f32 {
     }
 }
 
+/// Caps nested MathML layout/analysis recursion (e.g. hundreds of nested `<mrow>`) to avoid stack overflow.
+const MAX_MATH_TREE_DEPTH: usize = 128;
+
+thread_local! {
+    static MATH_LAYOUT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct MathLayoutDepthGuard {
+    exceeded: bool,
+}
+
+impl MathLayoutDepthGuard {
+    fn enter() -> Self {
+        let exceeded = MATH_LAYOUT_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current + 1);
+            current >= MAX_MATH_TREE_DEPTH
+        });
+        Self { exceeded }
+    }
+}
+
+impl Drop for MathLayoutDepthGuard {
+    fn drop(&mut self) {
+        MATH_LAYOUT_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
 /// The maximum number of glyphs in a shaped glyph assembly.
 const MAXIMUM_ASSEMBLY_GLYPH_COUNT: usize = u16::MAX as usize;
 
@@ -1598,8 +1628,23 @@ impl<'pass> MathFormattingContext<'pass> {
             .collect()
     }
 
+    fn is_in_flow_child(&self, child: Node) -> bool {
+        let facts = self.facts(child);
+        facts.is_box()
+            && !facts.is_absolutely_positioned()
+            && !facts.is_svg_resource_box()
+            && !self.run.pass.can_skip_is_anonymous_text_run(child)
+    }
+
     // https://w3c.github.io/mathml-core/#dfn-space-like
     fn is_space_like(&self, node: Node) -> bool {
+        self.is_space_like_with_depth(node, 0)
+    }
+
+    fn is_space_like_with_depth(&self, node: Node, depth: usize) -> bool {
+        if depth >= MAX_MATH_TREE_DEPTH {
+            return false;
+        }
         // A MathML Core element is a space-like element if it is:
         let kind = self.kind(node);
         // - an <mtext> or <mspace>;
@@ -1611,7 +1656,7 @@ impl<'pass> MathFormattingContext<'pass> {
             return self
                 .in_flow_children_of(node)
                 .into_iter()
-                .all(|child| self.is_space_like(child));
+                .all(|child| self.is_space_like_with_depth(child, depth + 1));
         }
         false
     }
@@ -1619,6 +1664,13 @@ impl<'pass> MathFormattingContext<'pass> {
     /// The core operator of the embellished operator `node`, or `None` if `node` is not an embellished operator.
     // https://w3c.github.io/mathml-core/#dfn-embellished-operator
     fn core_operator(&self, node: Node) -> Option<Node> {
+        self.core_operator_with_depth(node, 0)
+    }
+
+    fn core_operator_with_depth(&self, node: Node, depth: usize) -> Option<Node> {
+        if depth >= MAX_MATH_TREE_DEPTH {
+            return Option::None;
+        }
         // A MathML Core element is an embellished operator if it is:
         let kind = self.kind(node);
         // - An <mo> element;
@@ -1630,10 +1682,12 @@ impl<'pass> MathFormattingContext<'pass> {
         if kind.is_scripted_element() || kind == MathLayoutKind::Mfrac {
             // The core operator of an embellished scripted element or <mfrac> element is the core operator of its
             // first in-flow child.
-            return self
-                .in_flow_children_of(node)
-                .first()
-                .and_then(|&child| self.core_operator(child));
+            let first_in_flow = self
+                .run
+                .pass
+                .children(node)
+                .find(|&child| self.is_in_flow_child(child));
+            return first_in_flow.and_then(|child| self.core_operator_with_depth(child, depth + 1));
         }
         // - a grouping element or <mpadded>, whose in-flow children consist (in any order) of one embellished operator
         //   and zero or more space-like elements.
@@ -1641,13 +1695,16 @@ impl<'pass> MathFormattingContext<'pass> {
             // The core operator of an embellished grouping element or <mpadded> is the core operator of its unique
             // embellished operator in-flow child.
             let mut core_operator = Option::None;
-            for child in self.in_flow_children_of(node) {
-                if let Some(child_core_operator) = self.core_operator(child) {
+            for child in self.run.pass.children(node) {
+                if !self.is_in_flow_child(child) {
+                    continue;
+                }
+                if let Some(child_core_operator) = self.core_operator_with_depth(child, depth + 1) {
                     if core_operator.is_some() {
                         return Option::None;
                     }
                     core_operator = Some(child_core_operator);
-                } else if !self.is_space_like(child) {
+                } else if !self.is_space_like_with_depth(child, depth + 1) {
                     return Option::None;
                 }
             }
@@ -1815,28 +1872,111 @@ impl<'pass> MathFormattingContext<'pass> {
         let pass = &self.run.pass;
         let lays_out_math = |node: Node| !node.is_invalid() && self.kind(node).uses_math_layout();
         let mut embellished_operator = operator;
-        loop {
+        let mut depth = 0;
+        while depth < MAX_MATH_TREE_DEPTH {
             let parent = pass.parent(embellished_operator);
             if !lays_out_math(parent) || self.core_operator(parent) != Some(operator) {
                 break;
             }
             embellished_operator = parent;
+            depth += 1;
         }
         let parent = pass.parent(embellished_operator);
-        if lays_out_math(parent) {
-            let siblings = self.in_flow_children_of(parent);
-            if let Some(index) = siblings.iter().position(|&sibling| sibling == embellished_operator) {
-                let parent_kind = self.kind(parent);
-                let first_and_last_non_space_like = self.first_and_last_non_space_like(&siblings, parent_kind);
-                return self.embellished_operator_properties(
-                    &siblings,
-                    index,
-                    parent_kind,
-                    first_and_last_non_space_like,
-                );
+        if lays_out_math(parent) && self.is_in_flow_child(embellished_operator) {
+            let parent_kind = self.kind(parent);
+            // Determine the operator form locally by walking previous/next siblings instead of
+            // allocating all in-flow children of `parent` for every `<mo>`, which is O(n^2) for
+            // long `<mrow>` runs.
+            let form_from_siblings = || {
+                if parent_kind.is_grouping_element()
+                    || matches!(parent_kind, MathLayoutKind::Mpadded | MathLayoutKind::Msqrt)
+                {
+                    let mut has_non_space_like_before = false;
+                    let mut sibling = pass.previous_sibling(embellished_operator);
+                    while !sibling.is_invalid() {
+                        if self.is_in_flow_child(sibling) && !self.is_space_like(sibling) {
+                            has_non_space_like_before = true;
+                            break;
+                        }
+                        sibling = pass.previous_sibling(sibling);
+                    }
+                    let mut has_non_space_like_after = false;
+                    let mut sibling = pass.next_sibling(embellished_operator);
+                    while !sibling.is_invalid() {
+                        if self.is_in_flow_child(sibling) && !self.is_space_like(sibling) {
+                            has_non_space_like_after = true;
+                            break;
+                        }
+                        sibling = pass.next_sibling(sibling);
+                    }
+                    if !has_non_space_like_before && has_non_space_like_after {
+                        return OperatorForm::Prefix;
+                    }
+                    if has_non_space_like_before && !has_non_space_like_after {
+                        return OperatorForm::Postfix;
+                    }
+                }
+                if parent_kind.is_scripted_element() {
+                    let mut sibling = pass.previous_sibling(embellished_operator);
+                    while !sibling.is_invalid() {
+                        if self.is_in_flow_child(sibling) {
+                            return OperatorForm::Postfix;
+                        }
+                        sibling = pass.previous_sibling(sibling);
+                    }
+                }
+                OperatorForm::Infix
+            };
+            return self.operator_properties_with_form(operator, form_from_siblings);
+        }
+        self.operator_properties_with_form(operator, || OperatorForm::Infix)
+    }
+
+    fn operator_properties_with_form(
+        &self,
+        core_operator: Node,
+        fallback_form_fn: impl FnOnce() -> OperatorForm,
+    ) -> Option<OperatorProperties> {
+        let attributes = self.run.pass.arena().math_attribute_facts(core_operator);
+        let explicit_form = OperatorForm::from_attribute(attributes.form);
+        let form = explicit_form.unwrap_or_else(fallback_form_fn);
+        let mut category = OperatorCategory::Default;
+        if let Some(content) = self.operator_text_content(core_operator) {
+            category = operator_category(&content, form);
+            if category == OperatorCategory::Default && explicit_form.is_none() {
+                for fallback_form in [OperatorForm::Infix, OperatorForm::Postfix, OperatorForm::Prefix] {
+                    category = operator_category(&content, fallback_form);
+                    if category != OperatorCategory::Default {
+                        break;
+                    }
+                }
             }
         }
-        self.embellished_operator_properties(&[embellished_operator], 0, MathLayoutKind::NotMathML, Option::None)
+        let core_style = self.style(core_operator);
+        let (lspace, rspace) = category.spacing_in_eighteenths_of_em();
+        let dictionary_lspace = core_style.font_size().scaled(f64::from(lspace) / 18.0);
+        let dictionary_rspace = core_style.font_size().scaled(f64::from(rspace) / 18.0);
+        let lspace = attributes
+            .lspace
+            .resolve(&core_style, dictionary_lspace)
+            .unwrap_or(dictionary_lspace);
+        let rspace = attributes
+            .rspace
+            .resolve(&core_style, dictionary_rspace)
+            .unwrap_or(dictionary_rspace);
+        let dictionary_flags = category.flags();
+        let flags = OperatorFlags {
+            stretchy: math_boolean_or(attributes.stretchy, dictionary_flags.stretchy),
+            symmetric: math_boolean_or(attributes.symmetric, dictionary_flags.symmetric),
+            largeop: math_boolean_or(attributes.largeop, dictionary_flags.largeop),
+            movablelimits: math_boolean_or(attributes.movablelimits, dictionary_flags.movablelimits),
+        };
+        Some(OperatorProperties {
+            core_operator,
+            lspace,
+            rspace,
+            flags,
+        })
     }
 
     /// The glyph an <mo> is drawn with, if it is stretched or a large operator.
@@ -2267,6 +2407,7 @@ impl<'pass> MathFormattingContext<'pass> {
     }
 
     fn run(&mut self, run: &FormattingContextRun<'pass>, layout_input: LayoutInput) {
+        let depth_guard = MathLayoutDepthGuard::enter();
         let root = run.box_;
         let kind = self.kind(root);
         let constraints = run.sizing().constraints_for_child_context(
@@ -2274,13 +2415,21 @@ impl<'pass> MathFormattingContext<'pass> {
             &self.root_cells,
             layout_input.containing_block_constraints,
         );
-        let nodes = self.in_flow_children();
-        let children = self.layout_children(
-            &nodes,
-            kind,
-            constraints,
-            layout_input.sizing.math_stretch_size_constraint,
-        );
+        let nodes = if depth_guard.exceeded {
+            Vec::new()
+        } else {
+            self.in_flow_children()
+        };
+        let children = if depth_guard.exceeded {
+            Vec::new()
+        } else {
+            self.layout_children(
+                &nodes,
+                kind,
+                constraints,
+                layout_input.sizing.math_stretch_size_constraint,
+            )
+        };
 
         let root_style = self.style(root);
         let constants = MathConstants::for_style(&root_style);

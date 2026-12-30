@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::fast_hash::FastMap;
 use crate::layout::LayoutNodeArena;
+use crate::layout::inline_content::InlineItem;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::node_painting;
 use crate::painting::paint_read::{PaintRead, PaintRow};
@@ -22,6 +24,9 @@ pub struct FragmentOwnershipFilter {
     /// Sorted by begin and disjoint.
     pub included: Vec<FragmentRange>,
     pub excluded: Vec<FragmentRange>,
+    /// Indices into `InlineContent::items` owned by this paintable, precomputed in a single pass
+    /// per line root so painting many self-painting inline boxes does not scan `content.items` O(n^2).
+    pub owned_items: Option<Vec<u32>>,
 }
 
 impl FragmentOwnershipFilter {
@@ -30,6 +35,7 @@ impl FragmentOwnershipFilter {
             include_everything: true,
             included: Vec::new(),
             excluded: Vec::new(),
+            owned_items: None,
         }
     }
 
@@ -162,18 +168,31 @@ fn collect_fragment_ownership(
     let mut block_filter = FragmentOwnershipFilter::everything();
 
     let mut owners: Vec<NodeSlotId> = Vec::new();
+    let mut owner_indices: FastMap<NodeSlotId, usize> = FastMap::default();
     let mut filters: Vec<FragmentOwnershipFilter> = Vec::new();
-    let filter_index =
-        |owners: &mut Vec<NodeSlotId>, filters: &mut Vec<FragmentOwnershipFilter>, owner: NodeSlotId| -> usize {
-            if let Some(index) = owners.iter().position(|candidate| *candidate == owner) {
-                return index;
-            }
-            owners.push(owner);
-            filters.push(FragmentOwnershipFilter::default());
-            owners.len() - 1
-        };
+    let mut nearest_self_painting_cache: FastMap<NodeSlotId, Option<NodeSlotId>> = FastMap::default();
+    let filter_index = |owners: &mut Vec<NodeSlotId>,
+                        owner_indices: &mut FastMap<NodeSlotId, usize>,
+                        filters: &mut Vec<FragmentOwnershipFilter>,
+                        owner: NodeSlotId|
+     -> usize {
+        if let Some(&index) = owner_indices.get(&owner) {
+            return index;
+        }
+        let index = owners.len();
+        owners.push(owner);
+        owner_indices.insert(owner, index);
+        filters.push(FragmentOwnershipFilter::default());
+        index
+    };
+    let mut cached_nearest_self_painting = |node: NodeSlotId| -> Option<NodeSlotId> {
+        *nearest_self_painting_cache
+            .entry(node)
+            .or_insert_with(|| nearest_self_painting_inline_box(layout_arena, node))
+    };
 
-    for piece in layout_arena.committed_side_data(block).inline_box_pieces() {
+    let side = layout_arena.committed_side_data(block);
+    for piece in side.inline_box_pieces() {
         let Some(row) = layout_arena.node(piece.node) else {
             continue;
         };
@@ -182,7 +201,11 @@ fn collect_fragment_ownership(
         }
         // A box that lost all its fragments may still have a filter to clear.
         visit_inline_box(piece.node);
-        if piece.fragment_count == 0 || !paints_own_foreground(layout_arena, piece.node, row) {
+        if !paints_own_foreground(layout_arena, piece.node, row) {
+            continue;
+        }
+        let index = filter_index(&mut owners, &mut owner_indices, &mut filters, piece.node);
+        if piece.fragment_count == 0 {
             continue;
         }
         let ranges = || {
@@ -191,12 +214,11 @@ fn collect_fragment_ownership(
                 end: range.end,
             })
         };
-        let index = filter_index(&mut owners, &mut filters, piece.node);
         filters[index].included.extend(ranges());
         // The nearest self-painting box above owns the surrounding content but must not paint this
         // box's subtree; content outside any such box falls to the block.
-        if let Some(enclosing_owner) = nearest_self_painting_inline_box(layout_arena, piece.node) {
-            let index = filter_index(&mut owners, &mut filters, enclosing_owner);
+        if let Some(enclosing_owner) = cached_nearest_self_painting(piece.node) {
+            let index = filter_index(&mut owners, &mut owner_indices, &mut filters, enclosing_owner);
             filters[index].excluded.extend(ranges());
         } else {
             block_filter.excluded.extend(ranges());
@@ -204,10 +226,67 @@ fn collect_fragment_ownership(
     }
 
     block_filter.excluded.sort_by_key(|range| range.begin);
-    let mut owners_with_filters = vec![(block, block_filter)];
-    for (owner, mut filter) in owners.into_iter().zip(filters) {
+    for filter in &mut filters {
         filter.included.sort_by_key(|range| range.begin);
         filter.excluded.sort_by_key(|range| range.begin);
+    }
+
+    if let Some(content) = side.inline_content.as_ref()
+        && !content.items.is_empty()
+    {
+        let mut fragment_owner = vec![usize::MAX; content.fragments.len()];
+        for (owner_idx, filter) in filters.iter().enumerate() {
+            filter.for_each_owned_fragment_index(content.fragments.len(), |frag_index| {
+                if frag_index < fragment_owner.len() {
+                    fragment_owner[frag_index] = owner_idx;
+                }
+            });
+        }
+        let mut block_owned_items = Vec::new();
+        let mut owner_owned_items: Vec<Vec<u32>> = vec![Vec::new(); owners.len()];
+        for (item_index, item) in content.items.iter().enumerate() {
+            let item_index = item_index as u32;
+            match *item {
+                InlineItem::BoxPiece(piece_index) => {
+                    let piece = &content.inline_box_pieces[piece_index as usize];
+                    if !layout_arena.paintable_row_is_populated(piece.node) {
+                        continue;
+                    }
+                    let owner = if is_self_painting_inline(layout_arena, piece.node) {
+                        piece.node
+                    } else {
+                        cached_nearest_self_painting(piece.node).unwrap_or(block)
+                    };
+                    if owner == block {
+                        block_owned_items.push(item_index);
+                    } else if let Some(&owner_idx) = owner_indices.get(&owner) {
+                        owner_owned_items[owner_idx].push(item_index);
+                    }
+                }
+                InlineItem::TextFragment(frag_index) | InlineItem::AtomicInline(frag_index) => {
+                    let owner_idx = fragment_owner
+                        .get(frag_index as usize)
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    if owner_idx == usize::MAX {
+                        if block_filter.owns_fragment(frag_index) {
+                            block_owned_items.push(item_index);
+                        }
+                    } else {
+                        owner_owned_items[owner_idx].push(item_index);
+                    }
+                }
+            }
+        }
+        block_filter.owned_items = Some(block_owned_items);
+        for (filter, owned_items) in filters.iter_mut().zip(owner_owned_items) {
+            filter.owned_items = Some(owned_items);
+        }
+    }
+
+    let mut owners_with_filters = Vec::with_capacity(owners.len() + 1);
+    owners_with_filters.push((block, block_filter));
+    for (owner, filter) in owners.into_iter().zip(filters) {
         owners_with_filters.push((owner, filter));
     }
     owners_with_filters
@@ -223,19 +302,20 @@ fn assign_for_block(layout_arena: &mut impl PaintableRowsWrite, block: NodeSlotI
             previous_owners.push(node);
         }
     });
-    let mut boxes_with_previous_filters = Vec::new();
+    let mut boxes_with_previous_filters: FastMap<NodeSlotId, std::sync::Arc<FragmentOwnershipFilter>> =
+        FastMap::default();
     for node in previous_owners {
         if let Some(previous) = layout_arena.take_previous_fragment_ownership(node) {
-            boxes_with_previous_filters.push((node, previous));
+            boxes_with_previous_filters.insert(node, previous);
         }
     }
     if let Some(previous) = layout_arena.take_previous_fragment_ownership(block) {
-        boxes_with_previous_filters.push((block, previous));
+        boxes_with_previous_filters.insert(block, previous);
     }
     for (owner, filter) in owners_with_filters {
         let unchanged = boxes_with_previous_filters
-            .iter()
-            .any(|(previous_owner, previous)| *previous_owner == owner && **previous == filter);
+            .get(&owner)
+            .is_some_and(|previous| **previous == filter);
         if !unchanged {
             layout_arena.note_paint_change(
                 owner,
@@ -244,7 +324,7 @@ fn assign_for_block(layout_arena: &mut impl PaintableRowsWrite, block: NodeSlotI
         }
         layout_arena.committed_side_data_mut(owner).fragment_ownership = Some(std::sync::Arc::new(filter));
     }
-    for (previous_owner, _) in boxes_with_previous_filters {
+    for previous_owner in boxes_with_previous_filters.into_keys() {
         if layout_arena
             .committed_side_data(previous_owner)
             .fragment_ownership

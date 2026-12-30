@@ -739,62 +739,104 @@ impl<R: PaintRead, LeavesOut: PlanLeavesOut> PaintOrderBuilder<'_, R, LeavesOut>
         self.items
             .push(PaintOrderItem::Producer(PaintProducer::ForegroundHitTest));
 
-        let filter = crate::painting::fragment_ownership::effective_filter(arena, paintable);
+        let paintable_side = arena.committed_side_data(paintable);
+        let stored_filter = paintable_side.fragment_ownership.as_deref();
+        let fallback_filter;
+        let filter = if let Some(filter) = stored_filter {
+            filter
+        } else {
+            fallback_filter = crate::painting::fragment_ownership::effective_filter(arena, paintable);
+            &fallback_filter
+        };
         if content.items.is_empty() {
-            for index in 0..content.fragments.len() as u32 {
-                if filter.owns_fragment(index)
-                    && !self.leaves_out_line(root, content.fragments[index as usize].line_index)
-                {
+            filter.for_each_owned_fragment_index(content.fragments.len(), |index| {
+                if !self.leaves_out_line(root, content.fragments[index].line_index) {
                     self.items
-                        .push(PaintOrderItem::Producer(PaintProducer::TextFragment(index)));
+                        .push(PaintOrderItem::Producer(PaintProducer::TextFragment(index as u32)));
                 }
-            }
+            });
         }
         // CSS 2.2 Appendix E, step 7.2: backgrounds, borders and text are
         // interleaved in each line. Layout retains that order alongside geometry.
-        for item in &content.items {
+        if let Some(owned_items) = filter.owned_items.as_deref() {
             use crate::layout::inline_content::InlineItem;
-            let line_index = match *item {
-                InlineItem::BoxPiece(index) => content.inline_box_pieces[index as usize].line_index,
-                InlineItem::TextFragment(index) | InlineItem::AtomicInline(index) => {
-                    content.fragments[index as usize].line_index
-                }
-            };
-            if self.leaves_out_line(root, line_index) {
-                continue;
-            }
-            match *item {
-                InlineItem::BoxPiece(index) => {
-                    let piece = &content.inline_box_pieces[index as usize];
-                    if !arena.paintable_row_is_populated(piece.node) {
-                        continue;
+            for &item_index in owned_items {
+                let item = content.items[item_index as usize];
+                let line_index = match item {
+                    InlineItem::BoxPiece(index) => content.inline_box_pieces[index as usize].line_index,
+                    InlineItem::TextFragment(index) | InlineItem::AtomicInline(index) => {
+                        content.fragments[index as usize].line_index
                     }
-                    let owner = if crate::painting::fragment_ownership::is_self_painting_inline(arena, piece.node) {
-                        piece.node
-                    } else {
-                        crate::painting::fragment_ownership::nearest_self_painting_inline_box(arena, piece.node)
-                            .unwrap_or(root)
-                    };
-                    if owner == paintable {
+                };
+                if self.leaves_out_line(root, line_index) {
+                    continue;
+                }
+                match item {
+                    InlineItem::BoxPiece(index) => {
                         self.items
                             .push(PaintOrderItem::Producer(PaintProducer::InlinePiece(index)));
                     }
-                }
-                InlineItem::TextFragment(index) if filter.owns_fragment(index) => {
-                    self.items
-                        .push(PaintOrderItem::Producer(PaintProducer::TextFragment(index)));
-                }
-                InlineItem::AtomicInline(index) if filter.owns_fragment(index) => {
-                    let node = content.fragments[index as usize].layout_node;
-                    if arena.paintable_row_is_populated(node)
-                        && !self.has_stacking_context(node)
-                        && !self.inputs(node).has(PaintOrderFlag::Positioned)
-                        && !self.inputs(node).has(PaintOrderFlag::Floating)
-                    {
-                        self.append_stacking_context(node);
+                    InlineItem::TextFragment(index) => {
+                        self.items
+                            .push(PaintOrderItem::Producer(PaintProducer::TextFragment(index)));
+                    }
+                    InlineItem::AtomicInline(index) => {
+                        let node = content.fragments[index as usize].layout_node;
+                        if arena.paintable_row_is_populated(node)
+                            && !self.has_stacking_context(node)
+                            && !self.inputs(node).has(PaintOrderFlag::Positioned)
+                            && !self.inputs(node).has(PaintOrderFlag::Floating)
+                        {
+                            self.append_stacking_context(node);
+                        }
                     }
                 }
-                _ => {}
+            }
+        } else {
+            for item in &content.items {
+                use crate::layout::inline_content::InlineItem;
+                let line_index = match *item {
+                    InlineItem::BoxPiece(index) => content.inline_box_pieces[index as usize].line_index,
+                    InlineItem::TextFragment(index) | InlineItem::AtomicInline(index) => {
+                        content.fragments[index as usize].line_index
+                    }
+                };
+                if self.leaves_out_line(root, line_index) {
+                    continue;
+                }
+                match *item {
+                    InlineItem::BoxPiece(index) => {
+                        let piece = &content.inline_box_pieces[index as usize];
+                        if !arena.paintable_row_is_populated(piece.node) {
+                            continue;
+                        }
+                        let owner = if crate::painting::fragment_ownership::is_self_painting_inline(arena, piece.node) {
+                            piece.node
+                        } else {
+                            crate::painting::fragment_ownership::nearest_self_painting_inline_box(arena, piece.node)
+                                .unwrap_or(root)
+                        };
+                        if owner == paintable {
+                            self.items
+                                .push(PaintOrderItem::Producer(PaintProducer::InlinePiece(index)));
+                        }
+                    }
+                    InlineItem::TextFragment(index) if filter.owns_fragment(index) => {
+                        self.items
+                            .push(PaintOrderItem::Producer(PaintProducer::TextFragment(index)));
+                    }
+                    InlineItem::AtomicInline(index) if filter.owns_fragment(index) => {
+                        let node = content.fragments[index as usize].layout_node;
+                        if arena.paintable_row_is_populated(node)
+                            && !self.has_stacking_context(node)
+                            && !self.inputs(node).has(PaintOrderFlag::Positioned)
+                            && !self.inputs(node).has(PaintOrderFlag::Floating)
+                        {
+                            self.append_stacking_context(node);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         // The caret is painted over the line's content.

@@ -861,6 +861,10 @@ enum PrecedingBox {
     LineStart,
 }
 
+/// Caps nested SVG resource expansion (e.g. `<pattern>` DAG bombs) so tree planning cannot blow up exponentially.
+const MAX_SVG_RESOURCE_NESTING_DEPTH: u32 = 16;
+const MAX_SVG_RESOURCE_EXPANSIONS: u32 = 512;
+
 pub(crate) struct Planner<'a> {
     summaries: StyleSummaries,
     engine: &'a RetainedState,
@@ -886,6 +890,8 @@ pub(crate) struct Planner<'a> {
     latest_resource_boxes: crate::css::style::fast_hash::FastMap<StyleNodeID, NodeSlotId>,
     element_boxes_above_walk: u32,
     in_svg_resource_content: bool,
+    svg_resource_nesting_depth: u32,
+    svg_resource_expansions: u32,
     /// Whether the walk is inside SVG content, a `<foreignObject>` included.
     inside_svg_content: bool,
     /// Where the walk hands the jobs it makes, where threads run them while it goes on.
@@ -1021,6 +1027,8 @@ impl<'a> Planner<'a> {
             latest_resource_boxes: Default::default(),
             element_boxes_above_walk: 0,
             in_svg_resource_content: false,
+            svg_resource_nesting_depth: 0,
+            svg_resource_expansions: 0,
             inside_svg_content: false,
             dispatch: None,
             batch: None,
@@ -3088,6 +3096,8 @@ impl<'a> Planner<'a> {
     /// Plans `resource`, the root of SVG resource content, below the box of the element that references it, away from its
     /// place in tree order: its counters are resolved after the commit.
     fn plan_svg_resource_content(&mut self, resource: StyleNodeID, kind: SvgResourceKind) {
+        self.svg_resource_expansions = self.svg_resource_expansions.saturating_add(1);
+        self.svg_resource_nesting_depth += 1;
         let enclosing = std::mem::replace(&mut self.resolves_counters_after_commit, true);
         let enclosing_in_svg_resource_content = std::mem::replace(&mut self.in_svg_resource_content, true);
         self.restarts_counters_at_next_owner = true;
@@ -3097,11 +3107,17 @@ impl<'a> Planner<'a> {
         self.restarts_counters_at_next_owner = false;
         self.in_svg_resource_content = enclosing_in_svg_resource_content;
         self.resolves_counters_after_commit = enclosing;
+        self.svg_resource_nesting_depth -= 1;
     }
 
     /// Whether the box the resource element has is one of the boxes the walk is building the children of: a resource
     /// that references itself, directly or not, is not built inside itself again.
     fn resource_box_is_being_built(&self, resource: StyleNodeID) -> bool {
+        if self.svg_resource_nesting_depth >= MAX_SVG_RESOURCE_NESTING_DEPTH
+            || self.svg_resource_expansions >= MAX_SVG_RESOURCE_EXPANSIONS
+        {
+            return true;
+        }
         if let Some(&node) = self.latest_resource_boxes.get(&resource) {
             return self.tree.is_open_parent(node);
         }

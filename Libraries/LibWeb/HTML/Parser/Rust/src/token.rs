@@ -504,16 +504,51 @@ impl Token {
             return;
         };
 
-        let mut i = 0;
-        while i < attributes.len() {
-            let is_duplicate = (0..i).any(|seen_index| attributes[seen_index].local_name == attributes[i].local_name);
-            if is_duplicate {
+        let len = attributes.len();
+        if len <= 1 {
+            return;
+        }
+
+        if len <= 16 {
+            let mut write_index = 0;
+            for read_index in 0..len {
+                let is_duplicate = (0..write_index)
+                    .any(|seen_index| attributes[seen_index].local_name == attributes[read_index].local_name);
+                if is_duplicate {
+                    *had_duplicate_attribute = true;
+                } else {
+                    if write_index != read_index {
+                        attributes.swap(write_index, read_index);
+                    }
+                    write_index += 1;
+                }
+            }
+            attributes.truncate(write_index);
+            return;
+        }
+
+        #[cfg(not(test))]
+        let mut seen = std::collections::HashSet::with_capacity(len);
+        #[cfg(test)]
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(len);
+
+        let mut write_index = 0;
+        for read_index in 0..len {
+            #[cfg(not(test))]
+            let inserted = seen.insert(attributes[read_index].local_name.raw_identity());
+            #[cfg(test)]
+            let inserted = seen.insert(attributes[read_index].local_name.0.clone());
+
+            if !inserted {
                 *had_duplicate_attribute = true;
-                attributes.remove(i);
             } else {
-                i += 1;
+                if write_index != read_index {
+                    attributes.swap(write_index, read_index);
+                }
+                write_index += 1;
             }
         }
+        attributes.truncate(write_index);
     }
 
     #[inline(always)]
@@ -617,5 +652,56 @@ mod spare_buffer_tests {
         list.push(Attribute::default());
         drop(list);
         assert!(spare_value_capacities().is_empty());
+    }
+
+    #[test]
+    fn normalize_attributes_deduplicates_large_lists_preserving_first_order() {
+        let code_units = |s: &str| {
+            let mut units = CodeUnits::new();
+            units.push_ascii_str(s);
+            units
+        };
+        let mut token = Token {
+            token_type: TokenType::StartTag,
+            payload: TokenPayload::Tag {
+                tag_name: HtmlName::from_utf8("div"),
+                tag_id: TagId::for_name("div"),
+                self_closing: false,
+                had_duplicate_attribute: false,
+                attributes: AttributeList::new(),
+            },
+            ..Default::default()
+        };
+        for i in 0..32 {
+            token.attributes_mut().push(Attribute {
+                local_name: HtmlName::from_utf8(&format!("a{i}")),
+                value: code_units(&format!("first-{i}")),
+                ..Default::default()
+            });
+        }
+        // Duplicate existing names and interleave a new unique attribute at the end.
+        token.attributes_mut().push(Attribute {
+            local_name: HtmlName::from_utf8("a5"),
+            value: code_units("dup-5"),
+            ..Default::default()
+        });
+        token.attributes_mut().push(Attribute {
+            local_name: HtmlName::from_utf8("tail"),
+            value: code_units("kept"),
+            ..Default::default()
+        });
+        token.attributes_mut().push(Attribute {
+            local_name: HtmlName::from_utf8("a0"),
+            value: code_units("dup-0"),
+            ..Default::default()
+        });
+
+        token.normalize_attributes();
+        assert!(token.had_duplicate_attribute());
+        let attributes = token.attributes_mut();
+        assert_eq!(attributes.len(), 33);
+        assert_eq!(attributes[0].local_name, HtmlName::from_utf8("a0"));
+        assert_eq!(attributes[5].value.as_slice(), Utf16View::Latin1(b"first-5"));
+        assert_eq!(attributes[32].local_name, HtmlName::from_utf8("tail"));
     }
 }
