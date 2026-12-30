@@ -8,6 +8,7 @@
 
 #include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/IntrusiveList.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
@@ -109,16 +110,30 @@ public:
     void keep_only_clip_paths(ReadonlySpan<u64> drawn_path_identities);
 
 private:
+    struct ImageFrameLruNode {
+        explicit ImageFrameLruNode(u64 frame_id)
+            : id(frame_id)
+        {
+        }
+
+        u64 id { 0 };
+        IntrusiveListNode<ImageFrameLruNode> lru_node;
+    };
+
     struct ImageFrameImage;
     struct VideoSinkImage;
     struct TextBlob;
     struct ClipPath;
     struct LayerImageFilterCache;
     LayerImageFilterCache& ensure_layer_image_filter_cache();
+    void unlink_and_account_removed_image_frame(ImageFrameImage&);
+    void evict_image_frame_cache_to_fit(size_t bytes_needed, ImageFrameImage const* protected_entry);
 
     OwnPtr<LayerImageFilterCache> m_layer_image_filter_cache;
 
     HashMap<u64, NonnullOwnPtr<ImageFrameImage>> m_image_frame_images;
+    IntrusiveList<&ImageFrameLruNode::lru_node> m_image_frame_lru;
+    size_t m_image_frame_cache_bytes { 0 };
     HashMap<u64, NonnullOwnPtr<VideoSinkImage>> m_video_sink_images;
     HashMap<TextBlobCacheKey, NonnullOwnPtr<TextBlob>> m_text_blobs;
     size_t m_text_blob_cache_bytes { 0 };

@@ -100,6 +100,12 @@ u64 DecodedImageFrame::allocate_id()
     return s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
 }
 
+u64 DecodedImageFrame::allocate_pixel_identity()
+{
+    static Atomic<u64> s_next_pixel_identity { 1 };
+    return s_next_pixel_identity.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
+}
+
 ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_shared_memory(Core::AnonymousBuffer shared_memory, size_t offset_of_pixels, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
 {
     if (!is_valid_bitmap_format(to_underlying(format)))
@@ -211,6 +217,7 @@ DecodedImageFrame DecodedImageFrame::with_id(u64 id) const
 DecodedImageFrame DecodedImageFrame::with_pixels_reinterpreted_in(ColorSpace color_space, Optional<AlphaType> alpha_type) const
 {
     auto frame = with_id(allocate_id());
+    frame.m_pixel_identity = allocate_pixel_identity();
     frame.m_color_space = move(color_space);
     frame.m_alpha_type = alpha_type.value_or(m_alpha_type);
     return frame;

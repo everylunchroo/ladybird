@@ -55,23 +55,29 @@ struct DisplayListRasterCache::LayerImageFilterCache {
     HashMap<u64, BackdropEntry> backdrop_entries;
 };
 
-struct DisplayListRasterCache::ImageFrameImage {
+static constexpr size_t max_image_frame_cache_bytes = 64 * MiB;
+
+struct DisplayListRasterCache::ImageFrameImage : public DisplayListRasterCache::ImageFrameLruNode {
     AK_ALLOC_WITH_KMALLOC;
 
-    ImageFrameImage(Gfx::DecodedImageFrame frame, RefPtr<Gfx::SkiaBackendContext> skia_backend_context, sk_sp<SkImage> image)
-        : frame(move(frame))
+    ImageFrameImage(u64 frame_id, u64 pixel_identity, u64 gain_map_pixel_identity, RefPtr<Gfx::SkiaBackendContext> skia_backend_context)
+        : ImageFrameLruNode(frame_id)
+        , pixel_identity(pixel_identity)
+        , gain_map_pixel_identity(gain_map_pixel_identity)
         , skia_backend_context(move(skia_backend_context))
-        , image(move(image))
     {
     }
 
-    // A raster image, or a texture over the IOSurface of the frame, reads the pixels of the frame, so the frame must live
-    // as long as the image.
-    Gfx::DecodedImageFrame frame;
+    u64 pixel_identity { 0 };
+    u64 gain_map_pixel_identity { 0 };
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
     sk_sp<SkImage> image;
-    // This cache entry also owns the gain map frame through the primary frame.
     sk_sp<SkImage> gain_map_image;
+#ifdef AK_OS_MACOS
+    // Only macOS IOSurface-backed GPU textures borrow the frame's pixels directly.
+    Optional<Gfx::DecodedImageFrame> retained_iosurface_frame;
+#endif
+    size_t byte_size { 0 };
 };
 
 static void defer_release_video_frame_and_image(
@@ -139,7 +145,35 @@ struct DisplayListRasterCache::ClipPath {
 };
 
 DisplayListRasterCache::DisplayListRasterCache() = default;
-DisplayListRasterCache::~DisplayListRasterCache() = default;
+
+DisplayListRasterCache::~DisplayListRasterCache()
+{
+    m_image_frame_lru.clear();
+    m_image_frame_cache_bytes = 0;
+    m_image_frame_images.clear();
+}
+
+void DisplayListRasterCache::unlink_and_account_removed_image_frame(ImageFrameImage& entry)
+{
+    if (entry.lru_node.is_in_list())
+        m_image_frame_lru.remove(entry);
+    VERIFY(m_image_frame_cache_bytes >= entry.byte_size);
+    m_image_frame_cache_bytes -= entry.byte_size;
+    entry.byte_size = 0;
+}
+
+void DisplayListRasterCache::evict_image_frame_cache_to_fit(size_t bytes_needed, ImageFrameImage const* protected_entry)
+{
+    VERIFY(bytes_needed <= max_image_frame_cache_bytes);
+    while (m_image_frame_cache_bytes > max_image_frame_cache_bytes - bytes_needed) {
+        auto* oldest = m_image_frame_lru.first();
+        if (!oldest || oldest == protected_entry)
+            break;
+        auto oldest_id = oldest->id;
+        unlink_and_account_removed_image_frame(*static_cast<ImageFrameImage*>(oldest));
+        m_image_frame_images.remove(oldest_id);
+    }
+}
 
 void DisplayListRasterCache::forget_fonts(ReadonlySpan<u64> font_ids)
 {
@@ -161,8 +195,12 @@ void DisplayListRasterCache::forget_image_frames(ReadonlySpan<u64> image_frame_i
     // Filters retain the images of the image frames that they were made with.
     if (!image_frame_ids.is_empty())
         m_layer_image_filter_cache = nullptr;
-    for (auto id : image_frame_ids)
-        m_image_frame_images.remove(id);
+    for (auto id : image_frame_ids) {
+        if (auto it = m_image_frame_images.find(id); it != m_image_frame_images.end()) {
+            unlink_and_account_removed_image_frame(*it->value);
+            m_image_frame_images.remove(it);
+        }
+    }
 }
 
 void DisplayListRasterCache::forget_images()
@@ -170,6 +208,8 @@ void DisplayListRasterCache::forget_images()
     // Filters retain the images of the image frames that they were made with.
     if (!m_image_frame_images.is_empty())
         m_layer_image_filter_cache = nullptr;
+    m_image_frame_lru.clear();
+    m_image_frame_cache_bytes = 0;
     m_image_frame_images.clear();
     m_video_sink_images.clear();
 }
@@ -220,46 +260,101 @@ void DisplayListRasterCache::keep_only_layer_filters(ReadonlySpan<u64> drawn_lay
     m_layer_image_filter_cache->backdrop_entries.remove_all_matching([&](auto key, auto const&) { return !drawn.contains(key); });
 }
 
-static sk_sp<SkImage> create_skia_image(Gfx::DecodedImageFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
+struct CreatedSkiaImage {
+    sk_sp<SkImage> image;
+#ifdef AK_OS_MACOS
+    bool retains_iosurface { false };
+#endif
+};
+
+static CreatedSkiaImage create_skia_image(Gfx::DecodedImageFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
 {
     if (skia_backend_context) {
-        if (auto image = Gfx::sk_texture_image_sharing_pixels_of_decoded_image_frame(frame, *skia_backend_context))
-            return image;
+        if (auto image = Gfx::sk_texture_image_sharing_pixels_of_decoded_image_frame(frame, *skia_backend_context)) {
+#ifdef AK_OS_MACOS
+            return { move(image), true };
+#else
+            return { move(image) };
+#endif
+        }
     }
 
-    auto raster_image = Gfx::sk_image_from_decoded_image_frame(frame);
-    auto* gr_context = skia_backend_context ? skia_backend_context->sk_context() : nullptr;
-    if (!gr_context)
-        return raster_image;
+    if (auto* gr_context = skia_backend_context ? skia_backend_context->sk_context() : nullptr) {
+        // Borrow the decoded pixels strictly as a temporary upload source for TextureFromImage.
+        auto upload_source = Gfx::sk_image_from_decoded_image_frame(frame);
+        if (auto texture_image = SkImages::TextureFromImage(gr_context, upload_source.get(), skgpu::Mipmapped::kNo, skgpu::Budgeted::kYes))
+            return { move(texture_image) };
+    }
 
-    auto texture_image = SkImages::TextureFromImage(gr_context, raster_image.get(), skgpu::Mipmapped::kNo, skgpu::Budgeted::kYes);
-    if (texture_image)
-        return texture_image;
-    return raster_image;
+    // CPU raster fallback must own its pixel storage because ImageFrameImage does not retain a duplicate CPU frame.
+    return { Gfx::tone_mapped_image(frame.color_space(), Gfx::sk_image_adopting_bitmap(frame.bitmap_sharing_pixels(), frame.color_space()), nullptr) };
 }
 
 sk_sp<SkImage> DisplayListRasterCache::image_for_image_frame(Gfx::DecodedImageFrame const& frame, ImageFrameResourceId id, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, ImageRendition rendition)
 {
-    auto& cached = m_image_frame_images.ensure(id.value(), [&] {
-        return make<ImageFrameImage>(frame, skia_backend_context, sk_sp<SkImage> {});
-    });
-    // The pixels of a frame replaced under the same id are different even when it was not evicted.
-    if (!cached->frame.has_same_pixels_as(frame) || cached->frame.gain_map() != frame.gain_map()
-        || cached->skia_backend_context.ptr() != skia_backend_context.ptr()) {
-        cached = make<ImageFrameImage>(frame, skia_backend_context, sk_sp<SkImage> {});
-    }
-
+    Gfx::DecodedImageFrame const* source_frame = &frame;
     if (rendition == ImageRendition::GainMap) {
         auto const* gain_map = frame.gain_map();
         if (!gain_map)
             return nullptr;
-        if (!cached->gain_map_image)
-            cached->gain_map_image = create_skia_image(gain_map->image, skia_backend_context);
-        return cached->gain_map_image;
+        source_frame = &gain_map->image;
     }
-    if (!cached->image)
-        cached->image = create_skia_image(frame, skia_backend_context);
-    return cached->image;
+
+    auto const pixel_identity = frame.pixel_identity();
+    auto const gain_map_pixel_identity = frame.gain_map() ? frame.gain_map()->image.pixel_identity() : 0;
+
+    ImageFrameImage* cached = nullptr;
+    if (auto it = m_image_frame_images.find(id.value()); it != m_image_frame_images.end()) {
+        auto& existing = *it->value;
+        if (existing.pixel_identity == pixel_identity
+            && existing.gain_map_pixel_identity == gain_map_pixel_identity
+            && existing.skia_backend_context.ptr() == skia_backend_context.ptr()) {
+            cached = &existing;
+        } else {
+            unlink_and_account_removed_image_frame(existing);
+            m_image_frame_images.remove(it);
+        }
+    }
+
+    if (cached) {
+        auto& cached_slot = rendition == ImageRendition::GainMap ? cached->gain_map_image : cached->image;
+        if (cached_slot) {
+            m_image_frame_lru.append(*cached);
+            return cached_slot;
+        }
+    }
+
+    auto const rendition_bytes = source_frame->size_in_bytes();
+    auto created = create_skia_image(*source_frame, skia_backend_context);
+    if (!created.image)
+        return nullptr;
+
+    // Giant images exceeding the cache budget bypass the cache without evicting the working set.
+    if (rendition_bytes > max_image_frame_cache_bytes || (cached && cached->byte_size > max_image_frame_cache_bytes - rendition_bytes))
+        return created.image;
+
+    if (cached)
+        m_image_frame_lru.append(*cached);
+    evict_image_frame_cache_to_fit(rendition_bytes, cached);
+
+    if (!cached) {
+        auto entry = make<ImageFrameImage>(id.value(), pixel_identity, gain_map_pixel_identity, skia_backend_context);
+        cached = entry.ptr();
+        m_image_frame_images.set(id.value(), move(entry));
+    }
+
+    if (rendition == ImageRendition::GainMap)
+        cached->gain_map_image = created.image;
+    else
+        cached->image = created.image;
+#ifdef AK_OS_MACOS
+    if (created.retains_iosurface && !cached->retained_iosurface_frame.has_value())
+        cached->retained_iosurface_frame = frame;
+#endif
+    cached->byte_size += rendition_bytes;
+    m_image_frame_cache_bytes += rendition_bytes;
+    m_image_frame_lru.append(*cached);
+    return created.image;
 }
 
 void DisplayListRasterCache::keep_only_video_sinks(ReadonlySpan<u64> drawn_video_sink_handles)

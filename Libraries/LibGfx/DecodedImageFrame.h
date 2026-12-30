@@ -74,12 +74,14 @@ public:
     // An id that no frame has, for an image that is drawn with other frames over time.
     // NB: Defined out of line, as each library that this was inlined into could count for itself.
     static u64 allocate_id();
+    static u64 allocate_pixel_identity();
 
     DecodedImageFrame with_pixels_reinterpreted_in(ColorSpace, Optional<AlphaType> = {}) const;
 
     DecodedGainMap const* gain_map() const { return m_identity->gain_map(); }
     ColorSpace const& color_space() const { return m_color_space; }
     u64 id() const { return m_identity->id(); }
+    u64 pixel_identity() const { return m_pixel_identity; }
     SharedIdentity const& identity() const { return m_identity; }
 
     BitmapFormat format() const { return m_format; }
@@ -134,6 +136,7 @@ private:
 
     DecodedImageFrame(Core::AnonymousBuffer shared_memory, size_t offset_of_pixels, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
         : m_identity(adopt_ref(*new SharedIdentity(allocate_id())))
+        , m_pixel_identity(allocate_pixel_identity())
         , m_shared_memory(move(shared_memory))
         , m_offset_of_pixels(offset_of_pixels)
         , m_pixels(m_shared_memory.data<u8>() + offset_of_pixels)
@@ -148,6 +151,7 @@ private:
 #ifdef AK_OS_MACOS
     DecodedImageFrame(NonnullRefPtr<SharedIOSurface> iosurface, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
         : m_identity(adopt_ref(*new SharedIdentity(allocate_id())))
+        , m_pixel_identity(allocate_pixel_identity())
         , m_iosurface(move(iosurface))
         , m_pixels(static_cast<u8 const*>(m_iosurface->handle.data()))
         , m_pitch(m_iosurface->handle.bytes_per_row())
@@ -160,6 +164,7 @@ private:
 #endif
 
     NonnullRefPtr<SharedIdentity> m_identity;
+    u64 m_pixel_identity { 0 };
     Core::AnonymousBuffer m_shared_memory;
     size_t m_offset_of_pixels { 0 };
 #ifdef AK_OS_MACOS
