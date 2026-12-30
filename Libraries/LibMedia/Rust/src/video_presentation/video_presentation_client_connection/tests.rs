@@ -311,5 +311,30 @@ fn a_server_that_makes_an_edge_ready_again_is_disconnected() {
         })
         .unwrap();
     test.pump_until(|test| test.is_closed);
-    assert!(test.client.take_effects().is_empty());
+    let effects = test.client.take_effects();
+    assert!(matches!(
+        effects.as_slice(),
+        [VideoPresentationClientEffect::SenderDisconnected { sender_id: 1 }]
+    ));
+}
+
+#[test]
+fn disconnecting_or_releasing_an_edge_reports_its_sender_id() {
+    let mut test = TestClient::create();
+    let clock = AnchoredClock::new(Duration::zero(), MediaTimeProgression::Stopped);
+    let (handle_one, _, _sink_one) = test.create_ticking_edge(&clock);
+    let (_, _, _sink_two) = test.create_ticking_edge(&clock);
+
+    assert_eq!(test.client.release_edge(handle_one), Some(1));
+    assert_eq!(test.client.release_edge(handle_one), None);
+    assert_eq!(test.client.active_sender_ids(), vec![2]);
+
+    test.peer.close();
+    test.pump_until(|test| test.is_closed);
+    let effects = test.client.take_effects();
+    assert!(matches!(
+        effects.as_slice(),
+        [VideoPresentationClientEffect::SenderDisconnected { sender_id: 2 }]
+    ));
+    assert!(test.client.active_sender_ids().is_empty());
 }

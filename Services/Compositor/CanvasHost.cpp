@@ -72,12 +72,33 @@ sk_sp<SkImage> CanvasHost::Canvas2DPainterResources::image_of_video_frame(Media:
 struct CanvasHost::VideoFrameImage {
     AK_ALLOC_WITH_KMALLOC;
 
-    // Kept until replaced, since the GPU samples the image after the commands are played.
-    RetainedVideoFrame frame;
+    explicit VideoFrameImage(RetainedVideoFrame retained_frame)
+        : frame(move(retained_frame))
+    {
+    }
+
+    ~VideoFrameImage()
+    {
+        if (skia_backend_context && last_drawn_submission_id != 0 && (frame.has_value() || image_on_gpu)) {
+            auto& backend_context = *skia_backend_context;
+            backend_context.defer_release_until_gpu_work_completes(
+                last_drawn_submission_id,
+                [frame = move(frame), image_on_gpu = move(image_on_gpu)]() mutable {
+                    // Release the GPU SkImage before dropping RetainedVideoFrame (which returns the surface to the decoder).
+                    image_on_gpu.reset();
+                    frame.clear();
+                });
+        }
+    }
+
+    // Kept until replaced and the GPU finishes sampling it.
+    Optional<RetainedVideoFrame> frame;
+    RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
     sk_sp<SkImage> image_on_gpu;
     // NB: A canvas that draws in memory does not read back image_on_gpu instead: Skia caches readbacks by image ID,
     //     and the image of a video surface keeps its ID while the surface shows new frames.
     sk_sp<SkImage> image_in_memory;
+    u64 last_drawn_submission_id { 0 };
 };
 
 CanvasHost::CanvasHost(RefPtr<Gfx::SkiaBackendContext> skia_backend_context)
@@ -126,12 +147,13 @@ void CanvasHost::write_pixels_into(Gfx::PaintingSurface& surface, ReadonlySpan<u
 sk_sp<SkImage> CanvasHost::held_video_frame_image(Media::VideoSinkHandle handle, LadybirdMediaRustVideoFrame const* held_frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context_of_canvas, Gfx::IntSize& picture_size)
 {
     auto* video_frame_image = m_video_frame_images.get(handle).value_or(nullptr);
-    if (!video_frame_image || video_frame_image->frame.borrowed_for_rust() != held_frame) {
-        auto new_video_frame_image = make<VideoFrameImage>(RetainedVideoFrame::retain(held_frame), sk_sp<SkImage> {}, sk_sp<SkImage> {});
+    if (!video_frame_image || video_frame_image->frame->borrowed_for_rust() != held_frame) {
+        auto new_video_frame_image = make<VideoFrameImage>(RetainedVideoFrame::retain(held_frame));
         video_frame_image = new_video_frame_image.ptr();
+        // Replacing the entry runs ~VideoFrameImage on the previous entry, deferring its GPU release if needed.
         m_video_frame_images.set(handle, move(new_video_frame_image));
     }
-    auto const& frame = video_frame_image->frame.view();
+    auto const& frame = video_frame_image->frame->view();
     picture_size = size_of(frame);
 
     if (!skia_backend_context_of_canvas) {
@@ -140,11 +162,31 @@ sk_sp<SkImage> CanvasHost::held_video_frame_image(Media::VideoSinkHandle handle,
         return video_frame_image->image_in_memory;
     }
 
+    if (video_frame_image->image_on_gpu && video_frame_image->skia_backend_context.ptr() != skia_backend_context_of_canvas.ptr()) {
+        if (video_frame_image->skia_backend_context && video_frame_image->last_drawn_submission_id != 0) {
+            auto& old_backend = *video_frame_image->skia_backend_context;
+            old_backend.defer_release_until_gpu_work_completes(
+                video_frame_image->last_drawn_submission_id,
+                [frame = video_frame_image->frame, image_on_gpu = move(video_frame_image->image_on_gpu)]() mutable {
+                    image_on_gpu.reset();
+                    frame.clear();
+                });
+        } else {
+            video_frame_image->image_on_gpu.reset();
+        }
+        video_frame_image->skia_backend_context = nullptr;
+        video_frame_image->last_drawn_submission_id = 0;
+    }
+
     if (!video_frame_image->image_on_gpu) {
         video_frame_image->image_on_gpu = sk_image_from_video_frame(frame, skia_backend_context_of_canvas);
-        if (video_frame_image->image_on_gpu)
+        if (video_frame_image->image_on_gpu) {
+            video_frame_image->skia_backend_context = skia_backend_context_of_canvas;
             m_took_up_video_frame_on_gpu = true;
+        }
     }
+    if (video_frame_image->image_on_gpu)
+        video_frame_image->last_drawn_submission_id = skia_backend_context_of_canvas->current_recording_submission_id();
     return video_frame_image->image_on_gpu;
 }
 

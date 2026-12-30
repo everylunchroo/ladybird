@@ -255,7 +255,8 @@ impl TestChannel {
                     effect: VideoPresentationSinkEffect::PresentNeeded,
                     ..
                 } => self.present_needed_count += 1,
-                VideoPresentationClientEffect::Sink { .. } => {}
+                VideoPresentationClientEffect::Sink { .. }
+                | VideoPresentationClientEffect::SenderDisconnected { .. } => {}
             }
         }
     }

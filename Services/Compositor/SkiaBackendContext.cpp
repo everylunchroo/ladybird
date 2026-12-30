@@ -88,12 +88,83 @@ static auto& main_thread_context()
     return *context;
 }
 
+struct AsyncFlushCallback {
+    AK_ALLOC_WITH_KMALLOC;
+
+    NonnullRefPtr<SkiaBackendContext> backend_context;
+    u64 submission_id { 0 };
+    Function<void()> callback;
+};
+
 static void invoke_async_flush_callback(void* context)
 {
-    auto* callback = static_cast<Function<void()>*>(context);
-    auto callback_to_invoke = move(*callback);
-    delete callback;
-    callback_to_invoke();
+    auto callback = adopt_own(*static_cast<AsyncFlushCallback*>(context));
+    callback->backend_context->on_submission_completed(callback->submission_id);
+    if (callback->callback)
+        callback->callback();
+}
+
+SkiaBackendContext::~SkiaBackendContext()
+{
+    auto remaining = move(m_pending_gpu_releases);
+    for (auto& pending : remaining) {
+        if (pending.release)
+            pending.release();
+    }
+}
+
+void SkiaBackendContext::defer_release_until_gpu_work_completes(u64 submission_id, Function<void()>&& release)
+{
+    if (!release)
+        return;
+    if (submission_id == 0 || submission_id <= m_completed_submission_id || !sk_context()) {
+        release();
+        return;
+    }
+    if (submission_id < m_next_submission_id) {
+        check_async_work_completion();
+        if (submission_id <= m_completed_submission_id) {
+            release();
+            return;
+        }
+    }
+    m_pending_gpu_releases.append(PendingGpuRelease { submission_id, move(release) });
+    if (!m_idle_cleanup_timer || !m_idle_cleanup_timer->is_active())
+        purge_unused_resources_once_idle();
+}
+
+void SkiaBackendContext::on_submission_completed(u64 submission_id)
+{
+    if (submission_id > m_completed_submission_id)
+        m_completed_submission_id = submission_id;
+    if (m_pending_gpu_releases.is_empty())
+        return;
+    Vector<Function<void()>> ready_releases;
+    m_pending_gpu_releases.remove_all_matching([&](PendingGpuRelease& pending) {
+        if (pending.submission_id > m_completed_submission_id)
+            return false;
+        ready_releases.append(move(pending.release));
+        return true;
+    });
+    for (auto& release : ready_releases) {
+        if (release)
+            release();
+    }
+}
+
+void SkiaBackendContext::release_all_pending_gpu_releases()
+{
+    if (has_pending_gpu_releases() && sk_context()) {
+        auto submission_id = m_next_submission_id++;
+        sk_context()->flush();
+        if (sk_context()->submit(GrSyncCpu::kYes))
+            on_submission_completed(submission_id);
+    }
+    auto remaining = move(m_pending_gpu_releases);
+    for (auto& pending : remaining) {
+        if (pending.release)
+            pending.release();
+    }
 }
 
 static SkSurfaces::BackendSurfaceAccess backend_access_for(PaintingSurface const& surface)
@@ -163,18 +234,38 @@ void SkiaBackendContext::exit_if_gpu_was_lost() const
 
 void SkiaBackendContext::flush_and_submit(PaintingSurface& surface)
 {
+    auto submission_id = m_next_submission_id++;
     flush_surface(*this, surface, {});
+    // Flush any remaining recorded ops on other surfaces so submission_id covers everything recorded so far.
+    sk_context()->flush();
     submit(GrSyncCpu::kYes);
+    on_submission_completed(submission_id);
+
+    perform_post_flush_cleanup();
+}
+
+void SkiaBackendContext::flush_and_submit_sync()
+{
+    auto* context = sk_context();
+    if (!context)
+        return;
+    auto submission_id = m_next_submission_id++;
+    context->flush();
+    submit(GrSyncCpu::kYes);
+    on_submission_completed(submission_id);
 
     perform_post_flush_cleanup();
 }
 
 void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Function<void()>&& callback)
 {
+    auto submission_id = m_next_submission_id++;
     GrFlushInfo flush_info {};
     flush_info.fFinishedProc = invoke_async_flush_callback;
-    flush_info.fFinishedContext = new Function<void()>(move(callback));
-    flush_surface(*this, surface, flush_info);
+    flush_info.fFinishedContext = make<AsyncFlushCallback>(NonnullRefPtr { *this }, submission_id, move(callback)).leak_ptr();
+    flush_surface(*this, surface, {});
+    // Flush any remaining recorded ops on other surfaces and attach the completion callback to the full submission.
+    sk_context()->flush(flush_info);
     submit(GrSyncCpu::kNo);
 
     perform_post_flush_cleanup();
@@ -183,7 +274,11 @@ void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Functi
 void SkiaBackendContext::flush_and_submit_without_waiting()
 {
     auto& context = *sk_context();
-    context.flush();
+    auto submission_id = m_next_submission_id++;
+    GrFlushInfo flush_info {};
+    flush_info.fFinishedProc = invoke_async_flush_callback;
+    flush_info.fFinishedContext = make<AsyncFlushCallback>(NonnullRefPtr { *this }, submission_id, Function<void()> {}).leak_ptr();
+    context.flush(flush_info);
     submit(GrSyncCpu::kNo);
 
     perform_post_flush_cleanup();
@@ -192,9 +287,10 @@ void SkiaBackendContext::flush_and_submit_without_waiting()
 void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)
 {
     auto& context = *sk_context();
+    auto submission_id = m_next_submission_id++;
     GrFlushInfo flush_info {};
     flush_info.fFinishedProc = invoke_async_flush_callback;
-    flush_info.fFinishedContext = new Function<void()>(move(callback));
+    flush_info.fFinishedContext = make<AsyncFlushCallback>(NonnullRefPtr { *this }, submission_id, move(callback)).leak_ptr();
     context.flush(flush_info);
     submit(GrSyncCpu::kNo);
 
@@ -221,9 +317,19 @@ void SkiaBackendContext::submit_if_resource_cache_is_over_budget()
     if (remaining_bytes < resource_cache_high_watermark(limit))
         return;
 
-    context.flush();
+    auto submission_id = m_next_submission_id++;
     auto const sync = remaining_bytes >= resource_cache_critical_watermark(limit) ? GrSyncCpu::kYes : GrSyncCpu::kNo;
-    submit(sync);
+    if (sync == GrSyncCpu::kYes) {
+        context.flush();
+        submit(GrSyncCpu::kYes);
+        on_submission_completed(submission_id);
+    } else {
+        GrFlushInfo flush_info {};
+        flush_info.fFinishedProc = invoke_async_flush_callback;
+        flush_info.fFinishedContext = make<AsyncFlushCallback>(NonnullRefPtr { *this }, submission_id, Function<void()> {}).leak_ptr();
+        context.flush(flush_info);
+        submit(GrSyncCpu::kNo);
+    }
     perform_post_flush_cleanup();
     m_lowest_cache_usage_since_pressure_flush = resource_cache_bytes();
 }
@@ -237,6 +343,12 @@ void SkiaBackendContext::purge_unused_resources_once_idle()
         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
             auto& context = *sk_context();
             context.checkAsyncWorkCompletion();
+            if (has_pending_gpu_releases()) {
+                auto submission_id = m_next_submission_id++;
+                context.flush();
+                submit(GrSyncCpu::kYes);
+                on_submission_completed(submission_id);
+            }
             context.purgeUnlockedResources(GrPurgeResourceOptions::kAllResources);
             m_idle_cache_release_timer->restart();
         });
@@ -414,6 +526,7 @@ public:
 
     ~SkiaDirect3DBackendContext() override
     {
+        release_all_pending_gpu_releases();
         m_context.reset();
     }
 
@@ -474,6 +587,7 @@ public:
 
     ~SkiaVulkanBackendContext() override
     {
+        release_all_pending_gpu_releases();
         m_context.reset();
 #    ifdef USE_VULKAN_DMABUF_IMAGES
         if (m_vulkan_context.command_pool != VK_NULL_HANDLE)
@@ -553,6 +667,7 @@ public:
 
     ~SkiaMetalBackendContext() override
     {
+        release_all_pending_gpu_releases();
         m_context.reset();
     }
 

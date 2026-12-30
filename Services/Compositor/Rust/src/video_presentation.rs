@@ -79,8 +79,12 @@ impl HostedClient {
         self.connection.borrow_mut().create_edge(handle)
     }
 
-    pub fn release_edge(&self, handle: VideoSinkHandle) {
-        self.connection.borrow_mut().release_edge(handle);
+    pub fn release_edge(&self, handle: VideoSinkHandle) -> Option<u64> {
+        self.connection.borrow_mut().release_edge(handle)
+    }
+
+    pub fn active_sender_ids(&self) -> Vec<u64> {
+        self.connection.borrow().active_sender_ids()
     }
 }
 

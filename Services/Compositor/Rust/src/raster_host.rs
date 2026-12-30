@@ -373,6 +373,8 @@ pub struct FfiRasterHost {
     pub read_image_frame: unsafe extern "C" fn(*const DecodedImageFrame, *mut u8, usize) -> bool,
     /// Drops the image that the 2D canvases of the client made from a frame of the video sink, which is gone.
     pub forget_canvas_2d_image_of_video_sink: unsafe extern "C" fn(*mut c_void, u64, u64),
+    /// Evicts cached GPU images of video surfaces belonging to a disconnected or released sender.
+    pub forget_video_surface_images_of_sender: unsafe extern "C" fn(*mut c_void, u64),
     /// Writes an image of what the surface holds now, which is null where there cannot be one.
     pub surface_image: unsafe extern "C" fn(*const PaintingSurface, *mut FfiCppObject),
     /// Writes an image of the frame on the GPU, which is null where there cannot be one.
@@ -959,6 +961,11 @@ impl RasterHost {
     pub fn forget_canvas_2d_image_of_video_sink(&self, client: WebContentClientId, sink_handle: VideoSinkHandle) {
         // SAFETY: The host outlives this.
         unsafe { (self.0.forget_canvas_2d_image_of_video_sink)(self.host(), client.0, sink_handle.0) };
+    }
+
+    pub fn forget_video_surface_images_of_sender(&self, sender_id: u64) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.forget_video_surface_images_of_sender)(self.host(), sender_id) };
     }
 
     /// When a frame shown through the presentation can be handed to it.

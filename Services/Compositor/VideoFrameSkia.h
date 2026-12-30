@@ -42,6 +42,10 @@ SkYUVAPixmaps make_yuva_pixmaps(Gfx::YUVData const&);
 // surfaces, so one that arrives otherwise is not drawn. Called before any client connects.
 void allow_video_surface_import();
 
+// Evicts cached GPU images created for surfaces owned by a disconnected or released sender, deferring each GPU
+// SkImage drop until its last recording submission finishes on the GPU.
+void forget_video_surface_images_of_sender(u64 sender_id);
+
 // Views a decoder's surface as a GPU image, sampling its planes where they already are instead of uploading a copy.
 // Returns null for a surface whose layout is not one the platform decoder produces, or on a platform that cannot
 // sample its surfaces yet.

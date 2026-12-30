@@ -74,16 +74,40 @@ struct DisplayListRasterCache::ImageFrameImage {
     sk_sp<SkImage> gain_map_image;
 };
 
+static void defer_release_video_frame_and_image(
+    RefPtr<Gfx::SkiaBackendContext> skia_backend_context,
+    u64 last_drawn_submission_id,
+    Optional<RetainedVideoFrame> drawn_frame,
+    sk_sp<SkImage> image)
+{
+    if (!skia_backend_context || last_drawn_submission_id == 0 || (!drawn_frame.has_value() && !image))
+        return;
+    auto& backend_context = *skia_backend_context;
+    backend_context.defer_release_until_gpu_work_completes(
+        last_drawn_submission_id,
+        [drawn_frame = move(drawn_frame), image = move(image)]() mutable {
+            // Release the GPU SkImage before dropping RetainedVideoFrame (which returns the surface to the decoder).
+            image.reset();
+            drawn_frame.clear();
+        });
+}
+
 struct DisplayListRasterCache::VideoSinkImage {
     AK_ALLOC_WITH_KMALLOC;
 
+    ~VideoSinkImage()
+    {
+        defer_release_video_frame_and_image(move(skia_backend_context), last_drawn_submission_id, move(drawn_frame), move(image));
+    }
+
     u64 frame_id { 0 };
     // Drawing is recorded here but read by the GPU afterwards, so the frame stays held, and its surface's pixels
-    // with it, until a different frame is drawn in its place.
+    // with it, until the GPU finishes the last submission that sampled it.
     Optional<RetainedVideoFrame> drawn_frame;
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
     sk_sp<SkImage> image;
     Gfx::IntSize visible_size;
+    u64 last_drawn_submission_id { 0 };
 };
 
 struct DisplayListRasterCache::TextBlob {
@@ -255,6 +279,8 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHand
     }();
     if (cached_image_matches) {
         cached_image.drawn_frame = frame;
+        if (skia_backend_context)
+            cached_image.last_drawn_submission_id = skia_backend_context->current_recording_submission_id();
         visible_size = cached_image.visible_size;
         return cached_image.image;
     }
@@ -263,11 +289,17 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHand
     if (!image)
         return nullptr;
 
+    defer_release_video_frame_and_image(
+        move(cached_image.skia_backend_context),
+        cached_image.last_drawn_submission_id,
+        move(cached_image.drawn_frame),
+        move(cached_image.image));
     cached_image.frame_id = frame.view().id;
     cached_image.drawn_frame = frame;
     cached_image.skia_backend_context = skia_backend_context;
     cached_image.image = image;
     cached_image.visible_size = size_of(frame.view());
+    cached_image.last_drawn_submission_id = skia_backend_context ? skia_backend_context->current_recording_submission_id() : 0;
     visible_size = cached_image.visible_size;
     return image;
 }

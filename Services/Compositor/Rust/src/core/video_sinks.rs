@@ -120,11 +120,21 @@ impl CompositorCore {
             Box::new(move || last_sender_id.fetch_add(1, Ordering::Relaxed) + 1),
             effect_receiver,
         );
-        let mut clients = self.video_sinks.clients.borrow_mut();
-        let sinks = clients.entry(client).or_default();
-        sinks.channel = Some(channel);
-        for &handle in sinks.states.keys() {
-            sinks.create_edge(handle);
+        let previous_sender_ids = {
+            let mut clients = self.video_sinks.clients.borrow_mut();
+            let sinks = clients.entry(client).or_default();
+            let previous_sender_ids = sinks
+                .channel
+                .replace(channel)
+                .map(|previous| previous.active_sender_ids())
+                .unwrap_or_default();
+            for &handle in sinks.states.keys() {
+                sinks.create_edge(handle);
+            }
+            previous_sender_ids
+        };
+        for sender_id in previous_sender_ids {
+            self.raster.forget_video_surface_images_of_sender(sender_id);
         }
     }
 
@@ -145,17 +155,21 @@ impl CompositorCore {
 
     pub fn remove_video_sink(&self, client: WebContentClientId, handle: VideoSinkHandle) {
         self.raster.forget_canvas_2d_image_of_video_sink(client, handle);
-        let removed_state = {
+        let (released_sender_id, removed_state) = {
             let mut clients = self.video_sinks.clients.borrow_mut();
             let Some(sinks) = clients.get_mut(&client) else {
                 return;
             };
             sinks.holds.remove_sink(handle);
-            if let Some(channel) = &sinks.channel {
-                channel.release_edge(MediaVideoSinkHandle::new(handle.0));
-            }
-            sinks.states.remove(&handle)
+            let released_sender_id = sinks
+                .channel
+                .as_ref()
+                .and_then(|channel| channel.release_edge(MediaVideoSinkHandle::new(handle.0)));
+            (released_sender_id, sinks.states.remove(&handle))
         };
+        if let Some(sender_id) = released_sender_id {
+            self.raster.forget_video_surface_images_of_sender(sender_id);
+        }
         // The client gave up on the sink, so it isn't waiting for it either.
         if let Some(reply) = removed_state.and_then(|state| state.up_to_date_reply) {
             reply.send(BringVideoSinkUpToDateResponse {});
@@ -164,7 +178,17 @@ impl CompositorCore {
     }
 
     pub fn forget_video_sinks_of_client(&self, client: WebContentClientId) {
-        self.video_sinks.clients.borrow_mut().remove(&client);
+        let sender_ids = self
+            .video_sinks
+            .clients
+            .borrow_mut()
+            .remove(&client)
+            .and_then(|sinks| sinks.channel)
+            .map(|channel| channel.active_sender_ids())
+            .unwrap_or_default();
+        for sender_id in sender_ids {
+            self.raster.forget_video_surface_images_of_sender(sender_id);
+        }
     }
 
     /// Answers whether the client had such a hold.
@@ -216,6 +240,9 @@ impl CompositorCore {
             }
             VideoPresentationClientEffect::Sink { handle, effect } => {
                 self.apply_video_sink_effect(client, VideoSinkHandle(handle.value()), effect, now);
+            }
+            VideoPresentationClientEffect::SenderDisconnected { sender_id } => {
+                self.raster.forget_video_surface_images_of_sender(sender_id);
             }
         }
         self.finish_entry(now);

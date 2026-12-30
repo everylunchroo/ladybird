@@ -218,11 +218,31 @@ SkYUVAPixmaps make_yuva_pixmaps(Gfx::YUVData const& yuv_data)
 struct VideoSurfaceImage {
     AK_ALLOC_WITH_KMALLOC;
 
+    VideoSurfaceImage(NonnullRefPtr<Gfx::SkiaBackendContext> skia_backend_context, Media::CodingIndependentCodePoints cicp, sk_sp<SkImage> image)
+        : skia_backend_context(move(skia_backend_context))
+        , cicp(cicp)
+        , image(move(image))
+    {
+    }
+
+    ~VideoSurfaceImage()
+    {
+        if (image && last_drawn_submission_id != 0) {
+            auto& backend_context = *skia_backend_context;
+            backend_context.defer_release_until_gpu_work_completes(
+                last_drawn_submission_id,
+                [image = move(image)]() mutable {
+                    image.reset();
+                });
+        }
+    }
+
     NonnullRefPtr<Gfx::SkiaBackendContext> skia_backend_context;
     Media::CodingIndependentCodePoints cicp;
     sk_sp<SkImage> image;
     u64 shown_frame_id { 0 };
     MonotonicTime last_drawn_time { MonotonicTime() };
+    u64 last_drawn_submission_id { 0 };
 };
 
 enum class VideoSurfaceImageContent : u8 {
@@ -324,6 +344,13 @@ void allow_video_surface_import()
     s_video_surface_import_is_allowed = true;
 }
 
+void forget_video_surface_images_of_sender(u64 sender_id)
+{
+    video_surface_images().remove_all_matching([sender_id](auto const& key, auto const&) {
+        return key.sender_id == sender_id;
+    });
+}
+
 // The surface is the frame's own or that of its attached alpha.
 static sk_sp<SkImage> image_for_video_surface(VideoFrameView const& frame, VideoFramePixelsView const& surface, VideoSurfaceImageContent content, VideoFramePixelsView const* attached_alpha_surface, Gfx::SkiaBackendContext& skia_backend_context)
 {
@@ -363,6 +390,7 @@ static sk_sp<SkImage> image_for_video_surface(VideoFrameView const& frame, Video
     }
 
     cached_image->last_drawn_time = MonotonicTime::now();
+    cached_image->last_drawn_submission_id = skia_backend_context.current_recording_submission_id();
     schedule_video_surface_image_expiry();
 
     if (cached_image->shown_frame_id != frame.id) {

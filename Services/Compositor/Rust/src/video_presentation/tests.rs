@@ -50,7 +50,8 @@ impl TestHost {
             VideoPresentationClientEffect::Sink {
                 effect: VideoPresentationSinkEffect::FreshnessChanged,
                 ..
-            } => {}
+            }
+            | VideoPresentationClientEffect::SenderDisconnected { .. } => {}
         }
     }
 }

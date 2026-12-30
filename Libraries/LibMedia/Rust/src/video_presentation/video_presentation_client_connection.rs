@@ -55,6 +55,10 @@ pub enum VideoPresentationClientEffect {
         handle: VideoSinkHandle,
         effect: VideoPresentationSinkEffect,
     },
+    // The edge's peer disconnected, so cached GPU surface images for this sender can be evicted.
+    SenderDisconnected {
+        sender_id: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -334,7 +338,7 @@ impl VideoPresentationClientConnection {
         Ok(())
     }
 
-    pub fn release_edge(&mut self, handle: VideoSinkHandle) {
+    pub fn release_edge(&mut self, handle: VideoSinkHandle) -> Option<u64> {
         let shared = &self.state.shared;
         let mut edge_id_to_release = None;
         let mut consumer = None;
@@ -345,17 +349,28 @@ impl VideoPresentationClientConnection {
                 break;
             }
         }
-        let Some(edge_id_to_release) = edge_id_to_release else {
-            return;
-        };
+        let edge_id_to_release = edge_id_to_release?;
         if let Some(consumer) = consumer {
             consumer.stop_consuming();
         }
         let released_edge_state = shared.edge_states.lock().unwrap().remove(&edge_id_to_release);
+        let released_sender_id = released_edge_state.as_ref().map(|edge_state| edge_state.sender_id);
         drop(released_edge_state);
         let _ = shared.connection.post(server_messages::ReleaseVideoEdge {
             edge_id: edge_id_to_release,
         });
+        released_sender_id
+    }
+
+    pub fn active_sender_ids(&self) -> Vec<u64> {
+        self.state
+            .shared
+            .edge_states
+            .lock()
+            .unwrap()
+            .values()
+            .map(|edge_state| edge_state.sender_id)
+            .collect()
     }
 }
 
@@ -363,7 +378,12 @@ impl ConnectionState {
     fn die(&mut self) {
         self.weakable.revoke_weak_refs();
         let edge_states = std::mem::take(&mut *self.shared.edge_states.lock().unwrap());
-        drop(edge_states);
+        let mut effects = self.shared.effects.lock().unwrap();
+        for edge_state in edge_states.into_values() {
+            effects.push(VideoPresentationClientEffect::SenderDisconnected {
+                sender_id: edge_state.sender_id,
+            });
+        }
     }
 
     fn consumer(&self, edge_id: u64) -> Option<Arc<RemoteVideoProducer>> {

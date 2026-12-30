@@ -196,6 +196,8 @@ void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, R
     raster_cache.keep_only_video_sinks(resources.video_sink_handles);
     raster_cache.keep_only_clip_paths(resources.clip_path_identities);
     raster_cache.keep_only_layer_filters(resources.layer_filter_cache_keys);
+    if (m_skia_backend_context && m_skia_backend_context->has_pending_gpu_releases())
+        schedule_gpu_completion_check();
 }
 
 CanvasHost& CompositorState::canvas_host_of(WebContentClientId client)
@@ -265,10 +267,8 @@ static void flush_surface_for_presentation([[maybe_unused]] Gfx::PaintingSurface
 void CompositorState::finish_gpu_work()
 {
 #ifdef USE_DIRECTX
-    if (auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context(); skia_backend_context && skia_backend_context->sk_context()) {
-        skia_backend_context->sk_context()->flush();
-        skia_backend_context->submit(GrSyncCpu::kYes);
-    }
+    if (auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context(); skia_backend_context && skia_backend_context->sk_context())
+        skia_backend_context->flush_and_submit_sync();
 #endif
 }
 
@@ -301,7 +301,8 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
 void CompositorState::gpu_work_finished(u64 token)
 {
     m_gpu_work_in_flight.remove(token);
-    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
+    auto has_pending_gpu_releases = m_skia_backend_context && m_skia_backend_context->has_pending_gpu_releases();
+    if (m_gpu_work_in_flight.is_empty() && !has_pending_gpu_releases && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
     RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());
 }
@@ -350,7 +351,9 @@ static void log_presented_frame(u64 page_id, Gfx::IntRect damage)
 
 void CompositorState::schedule_gpu_completion_check()
 {
-    if (!m_skia_backend_context || m_gpu_work_in_flight.is_empty())
+    if (!m_skia_backend_context)
+        return;
+    if (m_gpu_work_in_flight.is_empty() && !m_skia_backend_context->has_pending_gpu_releases())
         return;
 #ifdef USE_DIRECTX
     if (m_gpu_completion_fence) {
@@ -369,7 +372,8 @@ void CompositorState::schedule_gpu_completion_check()
 
 void CompositorState::check_gpu_completions()
 {
-    if (m_gpu_work_in_flight.is_empty()) {
+    auto has_pending_gpu_releases = m_skia_backend_context && m_skia_backend_context->has_pending_gpu_releases();
+    if (m_gpu_work_in_flight.is_empty() && !has_pending_gpu_releases) {
         if (m_gpu_completion_timer)
             m_gpu_completion_timer->stop();
         return;
@@ -378,7 +382,8 @@ void CompositorState::check_gpu_completions()
     if (m_skia_backend_context)
         m_skia_backend_context->check_async_work_completion();
 
-    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
+    has_pending_gpu_releases = m_skia_backend_context && m_skia_backend_context->has_pending_gpu_releases();
+    if (m_gpu_work_in_flight.is_empty() && !has_pending_gpu_releases && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
 }
 
@@ -460,7 +465,11 @@ RustFFI::FfiCompositorCoreHost CompositorState::core_host(CompositorState& state
             if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInitiated); result.is_error())
                 warnln("Could not set the QoS of a compositor client worker: {}", result.error()); },
         .create_canvas_host = [](void* host, u64 client) { state_of(host).m_canvas_hosts.set(WebContentClientId { client }, make<CanvasHost>(state_of(host).m_skia_backend_context)); },
-        .destroy_canvas_host = [](void* host, u64 client) { state_of(host).m_canvas_hosts.remove(WebContentClientId { client }); },
+        .destroy_canvas_host = [](void* host, u64 client) {
+            auto& state = state_of(host);
+            state.m_canvas_hosts.remove(WebContentClientId { client });
+            if (state.m_skia_backend_context && state.m_skia_backend_context->has_pending_gpu_releases())
+                state.schedule_gpu_completion_check(); },
         .set_font_service = [](void*, LadybirdIPCTransportHandle handle, Core::Handle::NativeType catalog, u64 catalog_size, u64 generation) {
             IPC::ChannelEnd<FontClientEndpoint> end { IPC::transport_handle_from_ffi(handle) };
             MUST(Gfx::FontDatabase::install_font_service(end, IPC::File::adopt_handle(Core::Handle::adopt(catalog)), catalog_size, generation)); },
@@ -531,12 +540,20 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             return true; },
         .flush_surface = [](Gfx::PaintingSurface const* surface) { mutable_surface(surface).flush_and_submit(); },
         .submit_gpu_work_without_waiting = [](void* host) {
-            if (auto& skia_backend_context = state_of(host).m_skia_backend_context)
-                skia_backend_context->flush_and_submit_without_waiting(); },
+            auto& state = state_of(host);
+            if (!state.m_skia_backend_context)
+                return;
+            state.m_skia_backend_context->flush_and_submit_without_waiting();
+            if (state.m_skia_backend_context->has_pending_gpu_releases())
+                state.schedule_gpu_completion_check(); },
         .create_targets_of_context = [](void* host, u64 context_id, DrawnResources const* page, DrawnResources const* overlays) {
             auto& state = state_of(host);
             state.m_presented_contexts.set(Context { context_id }, make<PresentedContext>(state, *page, *overlays)); },
-        .destroy_targets_of_context = [](void* host, u64 context_id) { state_of(host).m_presented_contexts.remove(Context { context_id }); },
+        .destroy_targets_of_context = [](void* host, u64 context_id) {
+            auto& state = state_of(host);
+            state.m_presented_contexts.remove(Context { context_id });
+            if (state.m_skia_backend_context && state.m_skia_backend_context->has_pending_gpu_releases())
+                state.schedule_gpu_completion_check(); },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::TargetState const* target_state, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), *target_state, resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* painter) { end_painting(painter); },
         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store, void* shared_image, void (*take_shared_image)(void*, ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>)) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store, [&](auto bytes, auto attachments) { take_shared_image(shared_image, bytes, attachments); }); },
@@ -561,9 +578,12 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             if (auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context())
                 skia_backend_context->purge_unused_resources_once_idle(); },
         .forget_images = [](void* host, u64 context_id) {
-            auto& context = state_of(host).presented_context(Context { context_id });
+            auto& state = state_of(host);
+            auto& context = state.presented_context(Context { context_id });
             context.page_raster_cache.forget_images();
-            context.overlay_raster_cache.forget_images(); },
+            context.overlay_raster_cache.forget_images();
+            if (state.m_skia_backend_context && state.m_skia_backend_context->has_pending_gpu_releases())
+                state.schedule_gpu_completion_check(); },
         .forget_images_of_image_frame = [](void* host, u64 context_id, u64 image_frame_id) { state_of(host).presented_context(Context { context_id }).page_raster_cache.forget_image_frames({ &image_frame_id, 1 }); },
         .log_presented_frame = [](void*, u64 page_id, Gfx::IntRect damage_rect) { log_presented_frame(page_id, damage_rect); },
         .release_store_later = [](void* host, u64 context_id, i32 bitmap_id) { state_of(host).release_store_later(Context { context_id }, bitmap_id); },
@@ -646,7 +666,16 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             return true; },
         .webgl_can_copy_images_into_textures = [](void* host, u64 client, Compositing::CanvasId canvas_id) { return state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).can_copy_images_into_textures(); },
         .read_image_frame = [](Gfx::DecodedImageFrame const* frame, u8* pixels, size_t pixels_size) { return CanvasHost::read_image_frame_into(*frame, { pixels, pixels_size }); },
-        .forget_canvas_2d_image_of_video_sink = [](void* host, u64 client, u64 sink_handle) { state_of(host).canvas_host_of(WebContentClientId { client }).forget_video_sink(Media::VideoSinkHandle { sink_handle }); },
+        .forget_canvas_2d_image_of_video_sink = [](void* host, u64 client, u64 sink_handle) {
+            auto& state = state_of(host);
+            state.canvas_host_of(WebContentClientId { client }).forget_video_sink(Media::VideoSinkHandle { sink_handle });
+            if (state.m_skia_backend_context && state.m_skia_backend_context->has_pending_gpu_releases())
+                state.schedule_gpu_completion_check(); },
+        .forget_video_surface_images_of_sender = [](void* host, u64 sender_id) {
+            forget_video_surface_images_of_sender(sender_id);
+            auto& state = state_of(host);
+            if (state.m_skia_backend_context && state.m_skia_backend_context->has_pending_gpu_releases())
+                state.schedule_gpu_completion_check(); },
         .surface_image = [](Gfx::PaintingSurface const* surface, RustFFI::FfiCppObject* image) {
             auto sk_image = surface->sk_image_snapshot<sk_sp<SkImage>>();
             if (!sk_image)

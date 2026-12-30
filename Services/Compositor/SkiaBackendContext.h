@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
+#include <AK/Vector.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibGfx/Size.h>
@@ -63,18 +64,25 @@ public:
     static RefPtr<SkiaBackendContext> the_main_thread_context();
 
     SkiaBackendContext() { }
-    virtual ~SkiaBackendContext() { }
+    virtual ~SkiaBackendContext();
 
     // Submits the flushed work, and ends the process if the GPU was lost.
     void submit(GrSyncCpu);
     void exit_if_gpu_was_lost() const;
     void flush_and_submit(PaintingSurface&);
+    void flush_and_submit_sync();
     void flush_and_submit_async(PaintingSurface&, Function<void()>&&);
     // Flushes the work drawn into every surface.
     void flush_and_submit_async(Function<void()>&&);
     void flush_and_submit_without_waiting();
     void submit_if_resource_cache_is_over_budget();
     void check_async_work_completion();
+
+    u64 current_recording_submission_id() const { return m_next_submission_id; }
+    u64 completed_submission_id() const { return m_completed_submission_id; }
+    bool has_pending_gpu_releases() const { return !m_pending_gpu_releases.is_empty(); }
+    void defer_release_until_gpu_work_completes(u64 submission_id, Function<void()>&& release);
+    void on_submission_completed(u64 submission_id);
     // Purges the resources nothing uses once no work was flushed for a while, as after a flush. If still no work is
     // flushed for a longer while, the caches of glyphs and paths go too.
     void purge_unused_resources_once_idle();
@@ -88,7 +96,15 @@ public:
     virtual VulkanContext const& vulkan_context() = 0;
     virtual Direct3DContext& direct3d_context() { VERIFY_NOT_REACHED(); }
 
+protected:
+    void release_all_pending_gpu_releases();
+
 private:
+    struct PendingGpuRelease {
+        u64 submission_id { 0 };
+        Function<void()> release;
+    };
+
     // None while the GPU works, or where only a failed submission tells of its loss.
     virtual Optional<Error> reason_gpu_was_lost() const { return {}; }
 
@@ -98,6 +114,9 @@ private:
     RefPtr<Core::Timer> m_idle_cleanup_timer;
     RefPtr<Core::Timer> m_idle_cache_release_timer;
     size_t m_lowest_cache_usage_since_pressure_flush { 0 };
+    u64 m_next_submission_id { 1 };
+    u64 m_completed_submission_id { 0 };
+    Vector<PendingGpuRelease> m_pending_gpu_releases;
 };
 
 }
