@@ -3053,7 +3053,7 @@ void BrowserWindow::try_restore_extension_side_panel()
     auto const& target_id = *m_pending_restored_extension_side_panel_id;
     bool has_sidebar = false;
     for (auto const& action : extension_actions()) {
-        if (action.extension_id == target_id && action.is_sidebar) {
+        if (action.extension_id == target_id && action.button == WebView::ExtensionButton::Sidebar) {
             has_sidebar = true;
             break;
         }
@@ -3063,7 +3063,7 @@ void BrowserWindow::try_restore_extension_side_panel()
 
     auto extension_id = m_pending_restored_extension_side_panel_id.release_value();
     if (auto* hub = HubConnection::the_if_connected())
-        hub->async_extension_action_clicked(m_current_tab->view().view_id(), extension_id, true, 0, 0);
+        hub->async_extension_action_clicked(m_current_tab->view().view_id(), extension_id, WebView::ExtensionButton::Sidebar, 0, 0);
 }
 
 void BrowserWindow::update_extension_side_panel_header()

@@ -62,7 +62,9 @@ fn decode_header_with_limit(input: &mut &[u8], sample_limit: Option<usize>) -> O
         return None;
     };
     let extra_channel_count = decoder.basic_info()?.extra_channels.len();
-    decoder.set_pixel_format(JxlPixelFormat::rgba8(extra_channel_count)).ok()?;
+    decoder
+        .set_pixel_format(JxlPixelFormat::rgba8(extra_channel_count))
+        .ok()?;
     Some(decoder)
 }
 

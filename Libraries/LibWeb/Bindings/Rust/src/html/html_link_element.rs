@@ -548,7 +548,10 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
         };
         let existing_entry = IN_FLIGHT_STYLESHEETS.with(|map| {
             let mut map = map.borrow_mut();
-            let entry = map.get(&key).and_then(GcWeak::get).filter(|entry| !entry.finished.get());
+            let entry = map
+                .get(&key)
+                .and_then(GcWeak::get)
+                .filter(|entry| !entry.finished.get());
             if entry.is_none() {
                 map.remove(&key);
             }
@@ -568,12 +571,11 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
             &el.relevant_settings_object(),
             &materialize(&request),
             &FetchAlgorithms {
-                body_intent: BodyIntent::ConsumeForCallback,
-                process_response: None,
                 process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(
                     vm,
                     SharedStylesheetFetch { entry },
                 )),
+                ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
             },
             UseParallelQueue::No,
         );

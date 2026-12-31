@@ -90,7 +90,7 @@ use crate::html::media_data::{FailureSteps, update_pending_activity};
 use crate::html::media_presentation;
 use crate::html::media_presentation::{
     VideoSinkState, release_active_video_sink, release_screen_wake_lock, reset_video_frame_counts,
-    update_audio_play_state, update_screen_wake_lock,
+    update_audio_play_state, update_screen_wake_lock, video_sink_ticking_inputs_changed,
 };
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
@@ -728,7 +728,7 @@ pub(crate) fn removing_steps(
         pause_element(tree, element);
         // AD-HOC: Immediately re-evaluate video sink ticking so a disconnected video element suspends its
         //         MediaServer decoder instead of waiting for layout/GC.
-        step(tree, element, MediaStep::VideoSinkTickingInputsChanged);
+        video_sink_ticking_inputs_changed(tree, element);
     });
 }
 

@@ -3345,7 +3345,8 @@ PageClient::LivePageStateCapture PageClient::capture_live_page_state(bool includ
     script_builder.append("\n})();"sv);
 
     auto script_source = Utf16String::from_utf8(script_builder.string_view());
-    auto script = Web::HTML::ClassicScript::create("(session-capture)", move(script_source), settings, move(base_url), 1, Web::HTML::ClassicScript::MutedErrors::Yes);
+    auto script = Web::HTML::ClassicScript::create("(session-capture)", move(script_source), settings, move(base_url));
+    script->mute_errors();
     auto result = script->run_for_string_result();
     if (!result.has_value())
         return { move(origin), move(url), {} };
@@ -3387,7 +3388,8 @@ void PageClient::restore_live_page_state(URL::Origin const& expected_origin, URL
     script_builder.append("\n})();"sv);
 
     auto script_source = Utf16String::from_utf8(script_builder.string_view());
-    auto script = Web::HTML::ClassicScript::create("(session-restore)", move(script_source), settings, move(base_url), 1, Web::HTML::ClassicScript::MutedErrors::Yes);
+    auto script = Web::HTML::ClassicScript::create("(session-restore)", move(script_source), settings, move(base_url));
+    script->mute_errors();
     (void)script->run();
 }
 

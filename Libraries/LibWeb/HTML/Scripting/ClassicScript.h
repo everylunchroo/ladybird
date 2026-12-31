@@ -38,6 +38,8 @@ public:
     bool run();
 
     MutedErrors muted_errors() const { return m_muted_errors; }
+    // For scripts of the browser itself, whose errors the page must not see.
+    void mute_errors() { m_muted_errors = MutedErrors::Yes; }
 
 private:
     ClassicScript(URL::URL base_url, Utf16String filename, EnvironmentSettingsObject&, MutedErrors);
