@@ -43,6 +43,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HRESULT, IUnknown, Interface};
 
+use surface::DeviceShowingCompositionTextures;
 pub use surface::SharedTexture;
 
 /// The GPU that the main thread's Skia context paints with on Direct3D 12.
@@ -79,8 +80,7 @@ const MAXIMUM_COUNT_OF_COMPOSITION_TEXTURES_FILLED_WITH_COLORS: usize = 256;
 const MAXIMUM_COUNT_OF_PREPARED_VIDEO_TEXTURES: usize = 4;
 
 thread_local! {
-    /// The window servers that were told to let go of composition textures, some of them since their latest commit.
-    static WINDOW_SERVERS_TO_LET_GO: RefCell<Vec<Rc<Shared>>> = const { RefCell::new(Vec::new()) };
+    static WINDOW_SERVERS: RefCell<Vec<Weak<Shared>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Gives back the memory of the surfaces that were let go of. The window server holds on to it too until a commit tells
@@ -89,11 +89,15 @@ pub fn give_back_memory_of_released_surfaces() {
     if !device::d3d11_device_has_released_textures() {
         return;
     }
-    for window_server in WINDOW_SERVERS_TO_LET_GO.take() {
-        if window_server.is_to_let_go_since_commit.get() {
-            window_server.commit();
+    WINDOW_SERVERS.with_borrow_mut(|window_servers| {
+        window_servers.retain(|window_server| window_server.strong_count() > 0);
+        for window_server in window_servers.iter().filter_map(Weak::upgrade) {
+            let device = window_server.device_showing_composition_textures.as_ref();
+            if device.is_some_and(|device| device.lets_go_with_next_commit.get()) {
+                window_server.commit();
+            }
         }
-    }
+    });
     device::destroy_released_textures_of_d3d11_device();
 }
 
@@ -111,9 +115,8 @@ pub(super) struct Shared {
     pub device: IDCompositionDesktopDevice,
     /// None where the window server cannot show surfaces as they are, which it then shows by copying them into swap
     /// chains.
-    pub device_showing_composition_textures: Option<IDCompositionDevice4>,
+    device_showing_composition_textures: Option<Rc<DeviceShowingCompositionTextures>>,
     pub dxgi_factory: IDXGIFactory2,
-    is_to_let_go_since_commit: Cell<bool>,
     /// Each with the visual that holds it, as colors come and go as surfaces do.
     composition_textures_filled_with_colors: RefCell<HashMap<Color, (IDCompositionTexture, IDCompositionVisual2)>>,
     nv12_video_composition_supported: Cell<Option<bool>>,
@@ -132,22 +135,13 @@ impl Shared {
         if self.holds_changes_off_screen.get() {
             return;
         }
-        self.is_to_let_go_since_commit.set(false);
+        if let Some(device) = &self.device_showing_composition_textures {
+            device.lets_go_with_next_commit.set(false);
+        }
         // SAFETY: The device is live.
         if let Err(error) = unsafe { self.device.Commit() } {
             self.exit_if_gpu_was_lost(&error);
             ak::warnln!("Compositor: Unable to commit the visuals of remote layers: {error}");
-        }
-    }
-
-    /// Tells that the next commit has the window server let go of a composition texture.
-    fn is_to_let_go_of_composition_texture(self: &Rc<Self>) {
-        if !self.is_to_let_go_since_commit.replace(true) {
-            WINDOW_SERVERS_TO_LET_GO.with_borrow_mut(|window_servers| {
-                if !window_servers.iter().any(|window_server| Rc::ptr_eq(window_server, self)) {
-                    window_servers.push(self.clone());
-                }
-            });
         }
     }
 
@@ -173,7 +167,7 @@ impl Shared {
 
     /// A texture of one pixel of the color, which a visual scales up into a fill.
     pub(super) fn composition_texture_filled_with(&self, color: Color) -> Option<IDCompositionTexture> {
-        let device = self.device_showing_composition_textures.as_ref()?;
+        let device = &self.device_showing_composition_textures.as_ref()?.device;
         if let Some((texture, _)) = self.composition_textures_filled_with_colors.borrow().get(&color) {
             return Some(texture.clone());
         }
@@ -208,7 +202,7 @@ impl Shared {
         shown_size: IntSize,
         color_space: DXGI_COLOR_SPACE_TYPE,
     ) -> Option<video::VideoCompositionTexture> {
-        let device4 = self.device_showing_composition_textures.as_ref()?;
+        let device4 = &self.device_showing_composition_textures.as_ref()?.device;
         let d3d11_device1 = device::d3d11_device_for_composition_textures()?;
         let support_cell = self.video_composition_support_cell(surface.bit_depth());
         if support_cell.get() == Some(false) {
@@ -290,10 +284,7 @@ impl Shared {
     }
 }
 
-fn create_composition_texture_filled_with(
-    device: &IDCompositionDevice4,
-    color: Color,
-) -> windows::core::Result<IDCompositionTexture> {
+fn create_texture_filled_with(color: Color) -> windows::core::Result<ID3D11Texture2D> {
     let d3d11_device = device::d3d11_device_for_composition_textures()
         .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
     let description = D3D11_TEXTURE2D_DESC {
@@ -333,7 +324,14 @@ fn create_composition_texture_filled_with(
     // Another device sees what this one wrote into a shared texture only once its work is flushed.
     // SAFETY: The device is live.
     unsafe { d3d11_device.GetImmediateContext()?.Flush() };
-    let texture = texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+fn create_composition_texture_filled_with(
+    device: &IDCompositionDevice4,
+    color: Color,
+) -> windows::core::Result<IDCompositionTexture> {
+    let texture = create_texture_filled_with(color)?;
     // SAFETY: The texture is live, and made on the device the composition textures are checked for.
     let composition_texture = unsafe { device.CreateCompositionTexture(&texture) }?;
     // SAFETY: The texture is live.
@@ -373,7 +371,7 @@ impl DirectCompositionWindowServer {
                 .and_then(|created| Ok((created.cast::<IDCompositionDevice4>()?, created)));
             match created {
                 Ok((device4, created)) => {
-                    device_showing_composition_textures = Some(device4);
+                    device_showing_composition_textures = Some(DeviceShowingCompositionTextures::new(device4));
                     device = Some(created);
                 }
                 Err(error) => ak::warnln!(
@@ -392,22 +390,21 @@ impl DirectCompositionWindowServer {
                 }
             },
         };
-        Some(Rc::new(Self {
-            shared: Rc::new(Shared {
-                raster: raster.clone(),
-                gpu,
-                device,
-                device_showing_composition_textures,
-                dxgi_factory,
-                is_to_let_go_since_commit: Cell::new(false),
-                composition_textures_filled_with_colors: RefCell::new(HashMap::new()),
-                nv12_video_composition_supported: Cell::new(None),
-                p010_video_composition_supported: Cell::new(None),
-                prepared_video_textures: RefCell::new(VecDeque::with_capacity(MAXIMUM_COUNT_OF_PREPARED_VIDEO_TEXTURES)),
-                layers: RefCell::new(Vec::new()),
-                holds_changes_off_screen: Cell::new(false),
-            }),
-        }))
+        let shared = Rc::new(Shared {
+            raster: raster.clone(),
+            gpu,
+            device,
+            device_showing_composition_textures,
+            dxgi_factory,
+            composition_textures_filled_with_colors: RefCell::new(HashMap::new()),
+            nv12_video_composition_supported: Cell::new(None),
+            p010_video_composition_supported: Cell::new(None),
+            prepared_video_textures: RefCell::new(VecDeque::with_capacity(MAXIMUM_COUNT_OF_PREPARED_VIDEO_TEXTURES)),
+            layers: RefCell::new(Vec::new()),
+            holds_changes_off_screen: Cell::new(false),
+        });
+        WINDOW_SERVERS.with_borrow_mut(|window_servers| window_servers.push(Rc::downgrade(&shared)));
+        Some(Rc::new(Self { shared }))
     }
 }
 

@@ -504,6 +504,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_latest_content_of_a_pool_may_be_shown_again() {
+        let mut pool = PresentableSurfacePool::default();
+        let first = surface_of_size(&mut pool, SIZE);
+        assert!(first.content_may_be_shown_again.get());
+        let _lease = first.lease();
+        let second = surface_of_size(&mut pool, SIZE);
+        assert!(!first.content_may_be_shown_again.get());
+        assert!(second.content_may_be_shown_again.get());
+    }
+
+    #[test]
     fn pool_stops_growing_when_every_surface_is_busy() {
         let mut pool = PresentableSurfacePool::default();
         let _leases: Vec<_> = (0..MAXIMUM_SURFACE_COUNT_OF_POOL)
