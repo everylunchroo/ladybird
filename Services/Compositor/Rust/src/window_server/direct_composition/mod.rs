@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionDevice4,
-    IDCompositionTexture,
+    IDCompositionTexture, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -43,7 +43,6 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HRESULT, IUnknown, Interface};
 
-pub use device::destroy_released_textures_of_d3d11_device;
 pub use surface::SharedTexture;
 
 /// The GPU that the main thread's Skia context paints with on Direct3D 12.
@@ -79,6 +78,25 @@ fn is_loss_of_gpu(code: HRESULT) -> bool {
 const MAXIMUM_COUNT_OF_COMPOSITION_TEXTURES_FILLED_WITH_COLORS: usize = 256;
 const MAXIMUM_COUNT_OF_PREPARED_VIDEO_TEXTURES: usize = 4;
 
+thread_local! {
+    /// The window servers that were told to let go of composition textures, some of them since their latest commit.
+    static WINDOW_SERVERS_TO_LET_GO: RefCell<Vec<Rc<Shared>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Gives back the memory of the surfaces that were let go of. The window server holds on to it too until a commit tells
+/// it that the surfaces are gone, which no frame may come to do.
+pub fn give_back_memory_of_released_surfaces() {
+    if !device::d3d11_device_has_released_textures() {
+        return;
+    }
+    for window_server in WINDOW_SERVERS_TO_LET_GO.take() {
+        if window_server.is_to_let_go_since_commit.get() {
+            window_server.commit();
+        }
+    }
+    device::destroy_released_textures_of_d3d11_device();
+}
+
 struct PreparedVideoTexture {
     frame_id: u64,
     shown_size: IntSize,
@@ -95,10 +113,9 @@ pub(super) struct Shared {
     /// chains.
     pub device_showing_composition_textures: Option<IDCompositionDevice4>,
     pub dxgi_factory: IDXGIFactory2,
-    /// Tells apart the window servers that the composition textures of a surface belong to, as each belongs to the
-    /// device that made it.
-    pub id: u64,
-    composition_textures_filled_with_colors: RefCell<HashMap<Color, IDCompositionTexture>>,
+    is_to_let_go_since_commit: Cell<bool>,
+    /// Each with the visual that holds it, as colors come and go as surfaces do.
+    composition_textures_filled_with_colors: RefCell<HashMap<Color, (IDCompositionTexture, IDCompositionVisual2)>>,
     nv12_video_composition_supported: Cell<Option<bool>>,
     p010_video_composition_supported: Cell<Option<bool>>,
     prepared_video_textures: RefCell<VecDeque<PreparedVideoTexture>>,
@@ -115,10 +132,22 @@ impl Shared {
         if self.holds_changes_off_screen.get() {
             return;
         }
+        self.is_to_let_go_since_commit.set(false);
         // SAFETY: The device is live.
         if let Err(error) = unsafe { self.device.Commit() } {
             self.exit_if_gpu_was_lost(&error);
             ak::warnln!("Compositor: Unable to commit the visuals of remote layers: {error}");
+        }
+    }
+
+    /// Tells that the next commit has the window server let go of a composition texture.
+    fn is_to_let_go_of_composition_texture(self: &Rc<Self>) {
+        if !self.is_to_let_go_since_commit.replace(true) {
+            WINDOW_SERVERS_TO_LET_GO.with_borrow_mut(|window_servers| {
+                if !window_servers.iter().any(|window_server| Rc::ptr_eq(window_server, self)) {
+                    window_servers.push(self.clone());
+                }
+            });
         }
     }
 
@@ -145,11 +174,13 @@ impl Shared {
     /// A texture of one pixel of the color, which a visual scales up into a fill.
     pub(super) fn composition_texture_filled_with(&self, color: Color) -> Option<IDCompositionTexture> {
         let device = self.device_showing_composition_textures.as_ref()?;
-        if let Some(texture) = self.composition_textures_filled_with_colors.borrow().get(&color) {
+        if let Some((texture, _)) = self.composition_textures_filled_with_colors.borrow().get(&color) {
             return Some(texture.clone());
         }
-        let texture = match create_composition_texture_filled_with(device, color) {
-            Ok(texture) => texture,
+        let created = create_composition_texture_filled_with(device, color)
+            .and_then(|texture| Ok((surface::create_visual_holding(device, &texture)?, texture)));
+        let (holder, texture) = match created {
+            Ok(created) => created,
             Err(error) => {
                 ak::warnln!("Compositor: Unable to create a composition texture of a color: {error}");
                 return None;
@@ -159,7 +190,7 @@ impl Shared {
         if textures.len() >= MAXIMUM_COUNT_OF_COMPOSITION_TEXTURES_FILLED_WITH_COLORS {
             textures.clear();
         }
-        textures.insert(color, texture.clone());
+        textures.insert(color, (texture.clone(), holder));
         Some(texture)
     }
 
@@ -317,8 +348,6 @@ pub(super) struct DirectCompositionWindowServer {
 impl DirectCompositionWindowServer {
     /// None where the main thread's Skia context does not paint with Direct3D 12.
     pub(super) fn create(raster: &RasterHost) -> Option<Rc<dyn WindowServer>> {
-        static NEXT_WINDOW_SERVER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
         let gpu = raster.window_server_gpu_device()?;
         // SAFETY: The host hands out live objects, which live for as long as the process.
         let gpu = unsafe {
@@ -370,7 +399,7 @@ impl DirectCompositionWindowServer {
                 device,
                 device_showing_composition_textures,
                 dxgi_factory,
-                id: NEXT_WINDOW_SERVER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                is_to_let_go_since_commit: Cell::new(false),
                 composition_textures_filled_with_colors: RefCell::new(HashMap::new()),
                 nv12_video_composition_supported: Cell::new(None),
                 p010_video_composition_supported: Cell::new(None),

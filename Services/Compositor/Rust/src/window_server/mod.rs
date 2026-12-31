@@ -75,7 +75,7 @@ pub trait RemoteLayer {
 /// until it is asked.
 pub fn give_back_memory_of_released_surfaces() {
     #[cfg(windows)]
-    direct_composition::destroy_released_textures_of_d3d11_device();
+    direct_composition::give_back_memory_of_released_surfaces();
 }
 
 /// The window server of a new presentation, or none where frames reach the screen only through the presentation.

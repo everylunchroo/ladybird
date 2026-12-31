@@ -127,7 +127,11 @@ pub(super) fn d3d11_device_holds_released_texture() {
     D3D11_DEVICE_HOLDS_RELEASED_TEXTURES.set(true);
 }
 
-pub fn destroy_released_textures_of_d3d11_device() {
+pub(super) fn d3d11_device_has_released_textures() -> bool {
+    D3D11_DEVICE_HOLDS_RELEASED_TEXTURES.get()
+}
+
+pub(super) fn destroy_released_textures_of_d3d11_device() {
     if !D3D11_DEVICE_HOLDS_RELEASED_TEXTURES.replace(false) {
         return;
     }

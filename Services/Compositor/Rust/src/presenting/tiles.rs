@@ -122,6 +122,7 @@ fn pixel_count_of(size: IntSize) -> u64 {
 
 impl SpareSurfaces {
     fn keep(&mut self, surface: Rc<PresentableSurface>, now: MonotonicTime) {
+        surface.set_content_may_be_shown_again(false);
         self.least_recently_spared_first.push((surface, now));
         self.drop_surfaces_over_pixel_budget();
     }
@@ -648,6 +649,7 @@ impl LayerTiles {
             .translated(-drawn.rect.x as f32, -drawn.rect.y as f32)
             .clipped(drawn.rect);
         target.with_target_state(state, || paint(target));
+        surface.set_content_may_be_shown_again(true);
         self.own_surface_by_layer_and_scrollbar_part
             .insert(key, HeldOwnSurface { surface, holds: drawn });
         true
@@ -986,6 +988,7 @@ impl LayerTiles {
                         );
                         continue;
                     };
+                    place.surface().set_content_may_be_shown_again(true);
                     let replaced_tile = tile_pool.insert(
                         tile.content_hash,
                         PooledTile {

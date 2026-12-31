@@ -184,6 +184,7 @@ pub(super) struct Visuals {
     /// What a group, a tile or a color was last shown with, so that a frame sets only what it changes.
     shown_group: Option<Group>,
     shown_rect: Option<IntRect>,
+    /// The part of its surface that a tile was last shown with. Other tiles can show other parts of the surface.
     shown_rect_in_surface: Option<IntRect>,
     shown_color: Option<Color>,
 }
@@ -194,7 +195,7 @@ enum ShownStore {
     /// the same time.
     AsItIs {
         composition_texture: ShownTexture,
-        _store: PresentableSurfaceLease,
+        store: PresentableSurfaceLease,
     },
     /// The store is copied into a swap chain, which presents in no order with the commits that change the sublayers.
     CopiedInto(CompositionSwapChain),
@@ -436,17 +437,17 @@ impl LayerState {
             store.surface().did_hand_to_window_server();
             // SAFETY: The visual and the texture are live.
             unsafe { self.natives.frame_visual.SetContent(composition_texture.texture()) }?;
-            self.shown_store = Some(ShownStore::AsItIs {
+            self.replace_shown_store(Some(ShownStore::AsItIs {
                 composition_texture,
-                _store: store,
-            });
+                store,
+            }));
             return Ok(());
         }
         if !matches!(self.shown_store, Some(ShownStore::CopiedInto(_))) {
             let swap_chain = CompositionSwapChain::create(&self.natives.shared, painted_size, DXGI_ALPHA_MODE_IGNORE)?;
             // SAFETY: The visual and the swap chain are live.
             unsafe { self.natives.frame_visual.SetContent(&swap_chain.content()) }?;
-            self.shown_store = Some(ShownStore::CopiedInto(swap_chain));
+            self.replace_shown_store(Some(ShownStore::CopiedInto(swap_chain)));
         }
         let Some(ShownStore::CopiedInto(swap_chain)) = &mut self.shown_store else {
             unreachable!("the store is copied into a swap chain");
@@ -457,7 +458,21 @@ impl LayerState {
     fn stop_showing_store(&mut self) {
         // SAFETY: The visual is live.
         let _ = unsafe { self.natives.frame_visual.SetContent(None) };
-        self.shown_store = None;
+        self.replace_shown_store(None);
+    }
+
+    /// Keeps what the frame's visual shows by now, and has the window server let go of a store that it showed before.
+    /// Nothing is painted into a store again until it has.
+    fn replace_shown_store(&mut self, shown_store: Option<ShownStore>) {
+        let previous = std::mem::replace(&mut self.shown_store, shown_store);
+        if let Some(ShownStore::AsItIs {
+            composition_texture,
+            store,
+        }) = previous
+        {
+            drop(composition_texture);
+            store.surface().did_stop_showing_in_window_server();
+        }
     }
 
     fn stop_showing_frame(&mut self) {
@@ -588,24 +603,30 @@ impl LayerState {
 impl Natives {
     fn composition_texture_of(&self, surface: &PresentableSurface, needs_blending: bool) -> Option<ShownTexture> {
         let device = self.shared.device_showing_composition_textures.as_ref()?;
-        surface
-            .shared_texture()?
-            .show_in_visual(needs_blending, self.shared.id, device)
+        surface.shared_texture()?.show_in_visual(needs_blending, device)
     }
 
-    fn keep_replaced_video_frame(&mut self, previous: ShownContent) {
-        if let ShownContent::Video {
-            frame,
-            texture,
-            was_committed_to_window_server,
-            ..
-        } = previous
-        {
-            self.replaced_video_frames.push(ReplacedVideoFrame {
+    /// Lets go of what a visual no longer has as its content. A video frame is kept until the window server let go of it.
+    fn let_go_of_replaced_content(&mut self, previous: ShownContent) {
+        match previous {
+            ShownContent::None => {}
+            ShownContent::Surface {
+                lease,
+                composition_texture,
+            } => {
+                drop(composition_texture);
+                lease.surface().did_stop_showing_in_window_server();
+            }
+            ShownContent::Video {
                 frame,
                 texture,
                 was_committed_to_window_server,
-            });
+                ..
+            } => self.replaced_video_frames.push(ReplacedVideoFrame {
+                frame,
+                texture,
+                was_committed_to_window_server,
+            }),
         }
     }
 
@@ -796,9 +817,7 @@ impl Natives {
                 ) {
                     return Ok(());
                 }
-                let next_content = if let Some(composition_texture) =
-                    self.composition_texture_of(&surface, true)
-                {
+                let next_content = if let Some(composition_texture) = self.composition_texture_of(&surface, true) {
                     visuals.swap_chain = None;
                     surface.did_hand_to_window_server();
                     // SAFETY: The visual and the texture are live.
@@ -827,7 +846,7 @@ impl Natives {
                     }
                 };
                 let previous = std::mem::replace(&mut visuals.content, next_content);
-                self.keep_replaced_video_frame(previous);
+                self.let_go_of_replaced_content(previous);
                 Ok(())
             }
             PlacedContent::Video(frame) => {
@@ -879,7 +898,7 @@ impl Natives {
                         was_committed_to_window_server: false,
                     },
                 );
-                self.keep_replaced_video_frame(previous);
+                self.let_go_of_replaced_content(previous);
                 Ok(())
             }
         }
@@ -944,7 +963,7 @@ impl Natives {
         // SAFETY: The visual is live.
         if unsafe { visuals.outermost_visual.SetContent(None) }.is_ok() {
             let previous = std::mem::replace(&mut visuals.content, ShownContent::None);
-            self.keep_replaced_video_frame(previous);
+            self.let_go_of_replaced_content(previous);
         }
     }
 
@@ -1008,7 +1027,7 @@ impl Natives {
                 composition_texture: Some(composition_texture),
             },
         );
-        self.keep_replaced_video_frame(previous);
+        self.let_go_of_replaced_content(previous);
     }
 
     fn update_shown_color(&mut self, visuals: &mut Visuals, color: Color, rect: IntRect) {
@@ -1081,7 +1100,7 @@ impl NativeSublayers for Natives {
             let _ = unsafe { content_visual.SetContent(None) };
         }
         let previous = std::mem::replace(&mut visuals.content, ShownContent::None);
-        self.keep_replaced_video_frame(previous);
+        self.let_go_of_replaced_content(previous);
     }
 
     fn remove_sublayers_of_group(&mut self, group: &Visuals) {
@@ -1114,5 +1133,33 @@ fn add_visuals(parent: &IDCompositionVisual2, sublayers: &[&Visuals]) {
             continue;
         }
         visual_below = Some(visual);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_of_a_surface_fills_the_rect_it_is_placed_at() {
+        let part = IntRect {
+            x: 256,
+            y: 64,
+            width: 32,
+            height: 16,
+        };
+        let rect = IntRect {
+            x: -10,
+            y: 500,
+            width: 48,
+            height: 8,
+        };
+        let matrix = matrix_placing_part_of_content_at(part, rect);
+        let place = |x: i32, y: i32| (x as f32 * matrix.M11 + matrix.M31, y as f32 * matrix.M22 + matrix.M32);
+        assert_eq!(place(part.x, part.y), (rect.x as f32, rect.y as f32));
+        assert_eq!(
+            place(part.right(), part.bottom()),
+            (rect.right() as f32, rect.bottom() as f32)
+        );
     }
 }

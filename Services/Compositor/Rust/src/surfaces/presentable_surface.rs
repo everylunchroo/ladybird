@@ -104,6 +104,7 @@ pub struct PresentableSurface {
     was_handed_to_window_server: Cell<bool>,
     lease_count: Cell<usize>,
     system_may_purge: Cell<bool>,
+    content_may_be_shown_again: Cell<bool>,
 }
 
 impl PresentableSurface {
@@ -132,6 +133,7 @@ impl PresentableSurface {
             was_handed_to_window_server: Cell::new(false),
             lease_count: Cell::new(0),
             system_may_purge: Cell::new(false),
+            content_may_be_shown_again: Cell::new(false),
         })
     }
 
@@ -188,6 +190,30 @@ impl PresentableSurface {
         }
         // SAFETY: The caller hands over one reference to the PresentableSurface of a live Rc.
         Some(unsafe { Rc::from_raw(surface) })
+    }
+
+    /// Tells whether the content may be shown again as it is after the window server stopped showing it, as that of a tile
+    /// that is hidden for a moment may. Such a surface stays with the window server of Windows meanwhile, which has to
+    /// let go of it before anything is painted into it, so it stays busy until its owner tells that the content is gone
+    /// for good. The content of a surface is taken for gone until its owner tells otherwise.
+    pub fn set_content_may_be_shown_again(&self, may_be_shown_again: bool) {
+        self.content_may_be_shown_again.set(may_be_shown_again);
+        self.let_window_server_go_unless_content_may_be_shown_again();
+    }
+
+    /// Whoever showed the surface in the window server of Windows calls this once it shows something else there.
+    #[cfg(windows)]
+    pub fn did_stop_showing_in_window_server(&self) {
+        self.let_window_server_go_unless_content_may_be_shown_again();
+    }
+
+    fn let_window_server_go_unless_content_may_be_shown_again(&self) {
+        #[cfg(windows)]
+        if !self.content_may_be_shown_again.get()
+            && let Some(texture) = self.shared_texture()
+        {
+            texture.let_go_unless_shown();
+        }
     }
 
     // GPU work in flight on a surface counts as use too, so only a surface handed to the window server is checked.
@@ -309,8 +335,22 @@ impl PresentableSurfacePool {
         let fits = |surface: &PresentableSurface| {
             surface.size() == size && surface.painting_surface.gpu_backend_context() == gpu_backend_context
         };
+        // The next content takes the place of what each of them holds.
+        for surface in &self.surfaces {
+            surface.set_content_may_be_shown_again(false);
+        }
         self.surfaces.retain(|surface| fits(surface) || surface.is_busy());
 
+        let surface = self.surface_to_paint_into(fits, create)?;
+        surface.set_content_may_be_shown_again(true);
+        Some(surface)
+    }
+
+    fn surface_to_paint_into(
+        &mut self,
+        fits: impl Fn(&PresentableSurface) -> bool,
+        create: impl FnOnce() -> Option<Rc<PresentableSurface>>,
+    ) -> Option<Rc<PresentableSurface>> {
         let can_take_next_content = |surface: &PresentableSurface| fits(surface) && !surface.is_busy();
         if let Some(latest) = self.surfaces.last()
             && can_take_next_content(latest)
@@ -359,6 +399,7 @@ pub unsafe extern "C" fn compositor_presentable_surface_create(
         was_handed_to_window_server: Cell::new(false),
         lease_count: Cell::new(0),
         system_may_purge: Cell::new(false),
+        content_may_be_shown_again: Cell::new(false),
     }))
 }
 
