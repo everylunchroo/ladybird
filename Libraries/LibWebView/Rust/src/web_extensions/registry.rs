@@ -5705,7 +5705,7 @@ mod tests {
         };
         let unsupported = "Ladybird doesn\u{2019}t support this kind of extension.";
         for keys in [
-            r#""manifest_version": 3, "background": { "service_worker": "worker.js" }"#,
+            r#""manifest_version": 2, "background": { "service_worker": "worker.js" }"#,
             r#""manifest_version": 1"#,
             r#""manifest_version": 4"#,
         ] {
