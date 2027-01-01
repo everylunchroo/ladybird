@@ -4,6 +4,7 @@
     py Fork\\ladybird-mcp\\test_server.py Build\\release\\bin
 """
 
+import contextlib
 import http.server
 import json
 import os
@@ -12,6 +13,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+
+import server
 
 PAGE = b"""<!doctype html><title>Test page</title>
 <input id="who" placeholder="Name"><button onclick="out.textContent = 'Hello, ' + who.value">Greet</button>
@@ -47,6 +51,10 @@ class Client:
         reply = json.loads(self.process.stdout.readline())
         assert reply["id"] == self.next_id and "result" in reply, reply
         return reply["result"]
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait(timeout=30)
 
     def tool(self, name, **arguments):
         result = self.request("tools/call", {"name": name, "arguments": arguments})
@@ -100,9 +108,36 @@ def run(client, site, upload):
     assert unnamed["isError"] and "Give a ref" in unnamed["content"][0]["text"], unnamed
 
 
+def run_shared_sign_in(start, site):
+    """A browser that was open before the user signed in elsewhere sees the sign-in once it has been idle."""
+    with start(LADYBIRD_MCP_IDLE_SECONDS="1") as stale, start() as other:
+        stale.text("open_tab", url=site)
+        assert stale.text("eval_page", code="return document.cookie") == ""
+        old_tab = int(stale.text("list_tabs").splitlines()[-1].split()[0].rstrip(":"))
+        other.text("open_tab", url=site)
+        other.text("eval_page", code="document.cookie = 'signed=in; max-age=86400'")
+        other.close()
+        time.sleep(1.5)
+        opened = stale.text("open_tab", url=site)
+        assert stale.text("eval_page", code="return document.cookie") == "signed=in", "the sign-in was not seen"
+        assert f"tab {old_tab}:" not in opened, "a tab number was used again after the restart"
+
+
+def run_browser_death():
+    """A browser that has ended is replaced, instead of taking the server down."""
+    browser = server.Browser()
+    browser.start()
+    try:
+        browser.driver.kill()
+        browser.driver.wait()
+        assert browser.request("GET", "/window/handles")
+    finally:
+        browser.stop()
+
+
 def main():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    pages = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+    threading.Thread(target=pages.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         upload = pathlib.Path(directory) / "upload.txt"
         upload.write_text("x")
@@ -111,17 +146,28 @@ def main():
             "LADYBIRD_MCP_BIN": str(pathlib.Path(sys.argv[1]).resolve()),
             "LADYBIRD_MCP_PROFILE_PATH": str(pathlib.Path(directory) / "profile"),
         }
-        script = pathlib.Path(__file__).with_name("server.py")
-        command = [sys.executable, str(script)]
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment)
-        watchdog = threading.Timer(ANSWER_TIMEOUT_IN_SECONDS, process.kill)
-        watchdog.start()
-        try:
-            run(Client(process), f"http://127.0.0.1:{server.server_port}/", upload)
-        finally:
-            watchdog.cancel()
-            process.stdin.close()
-            process.wait(timeout=30)
+        site = f"http://127.0.0.1:{pages.server_port}/"
+
+        @contextlib.contextmanager
+        def start(**extra):
+            command = [sys.executable, str(pathlib.Path(__file__).with_name("server.py"))]
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**environment, **extra}
+            )
+            watchdog = threading.Timer(ANSWER_TIMEOUT_IN_SECONDS, process.kill)
+            watchdog.start()
+            client = Client(process)
+            try:
+                yield client
+            finally:
+                watchdog.cancel()
+                client.close()
+
+        with start() as client:
+            run(client, site, upload)
+        run_shared_sign_in(start, site)
+        os.environ.update(environment)
+        run_browser_death()
     print("ladybird-mcp test passed")
 
 

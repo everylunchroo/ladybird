@@ -4,12 +4,15 @@
 It starts Ladybird's own WebDriver server (ladybird-driver) the first time a tool is called, and one browser with it.
 That browser runs beside the one the user has open, with the same profile: the same sign-ins, bookmarks and extensions.
 It has no window unless LADYBIRD_MCP_WINDOW=1. It cannot see the tabs of the user's own window.
+A browser reads the profile's cookies only when it starts, so one left idle for 10 minutes is replaced by a fresh one on
+the next call, and its tabs are gone. If a site looks signed out here, that says nothing about the user's own window.
 
 Environment:
     LADYBIRD_MCP_BIN           folder with ladybird-driver.exe (default: ..\\bin of an installed copy, then the build)
     LADYBIRD_MCP_PROFILE       name of the profile (default: developer)
     LADYBIRD_MCP_PROFILE_PATH  a self-contained profile folder instead, as the tests use
     LADYBIRD_MCP_WINDOW        1 to show the browser's window
+    LADYBIRD_MCP_IDLE_SECONDS  how long the browser may be idle before the next call gets a fresh one (default: 600)
 """
 
 import atexit
@@ -19,11 +22,13 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
 PROTOCOL_VERSION = "2024-11-05"
 REQUEST_TIMEOUT_IN_SECONDS = 180
+IDLE_LIMIT_IN_SECONDS = float(os.environ.get("LADYBIRD_MCP_IDLE_SECONDS", "600"))
 DEFAULT_TEXT_LIMIT = 20000
 SNAPSHOT_LIMIT = 300
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
@@ -88,6 +93,8 @@ class Browser:
         self.port = None
         self.session = None
         self.tabs = {}
+        self.last_tab_number = 0
+        self.last_used = 0
 
     def start(self):
         folder = os.environ.get("LADYBIRD_MCP_BIN")
@@ -113,12 +120,19 @@ class Browser:
         if self.driver is None:
             return
         try:
-            if self.session:
+            # request() restarts a browser that has ended, so it must not be asked to end one.
+            if self.session and self.driver.poll() is None:
                 self.request("DELETE", "")
         except ToolError:
             pass
         self.driver.kill()
         self.driver, self.session, self.tabs = None, None, {}
+
+    def replace_if_idle(self):
+        """Another browser on this profile may have renewed a sign-in since this one read the cookies."""
+        # shortcut: a browser that is never idle keeps its old cookies; upgrade when CookieJar re-reads the database.
+        if self.driver is not None and time.monotonic() - self.last_used > IDLE_LIMIT_IN_SECONDS:
+            self.stop()
 
     def request(self, method, path, body=None, in_session=True):
         if in_session and (self.driver is None or self.driver.poll() is not None):
@@ -137,12 +151,13 @@ class Browser:
             raise ToolError(f"The browser did not answer: {error}") from error
 
     def tab_ids(self):
-        """The numbers of the open tabs. A tab keeps its number for as long as it is open."""
+        """The numbers of the open tabs. A number is never used again, not even after a restart of the browser."""
         handles = self.request("GET", "/window/handles")
         self.tabs = {number: handle for number, handle in self.tabs.items() if handle in handles}
         for handle in handles:
             if handle not in self.tabs.values():
-                self.tabs[max(self.tabs, default=0) + 1] = handle
+                self.last_tab_number += 1
+                self.tabs[self.last_tab_number] = handle
         return self.tabs
 
     def use_tab(self, number):
@@ -357,11 +372,14 @@ def call_tool(name, arguments):
     if name not in TOOLS:
         return {"content": [{"type": "text", "text": f"Unknown tool {name}"}], "isError": True}
     try:
+        BROWSER.replace_if_idle()
         result = TOOLS[name]["handler"](arguments or {})
     except ToolError as error:
         return {"content": [{"type": "text", "text": str(error)}], "isError": True}
     except KeyError as error:
         return {"content": [{"type": "text", "text": f"Missing argument {error}"}], "isError": True}
+    finally:
+        BROWSER.last_used = time.monotonic()
     return {"content": [result if isinstance(result, dict) else {"type": "text", "text": str(result)}]}
 
 
