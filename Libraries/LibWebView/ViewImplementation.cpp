@@ -2411,9 +2411,12 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
     if (m_external_url_confirmation_pending)
         return;
 
+    // NB: The log names the scheme only. The rest of such a URL can hold a sign-in ticket.
     auto action = m_external_url_request_policy.decide(url, has_transient_activation);
-    if (action == ExternalURLAction::Block)
+    if (action == ExternalURLAction::Block) {
+        dbgln("External URL: Refused a {}: link, which no recent click or key press of the user allows.", url.scheme());
         return;
+    }
 
     auto const headless_mode = Application::browser_options().headless_mode.has_value();
     if (!headless_mode && action == ExternalURLAction::Prompt && !on_request_external_url_confirmation)
@@ -2445,6 +2448,7 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
             return;
 
         if (!handler) {
+            dbgln("External URL: No application is registered for {}: links.", url.scheme());
             // This is step 4 of this algorithm:
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-create-a-non-fetch-scheme-document
             // Handler resolution is asynchronous, so population has already finished without a document.
@@ -2473,6 +2477,7 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
             return;
         }
 
+        dbgln("External URL: {} opens {}: links, {}.", handler->application_name(), url.scheme(), action == ExternalURLAction::Launch ? "starting it"sv : "asking the user"sv);
         if (action == ExternalURLAction::Launch) {
             handler->launch(url, [view_id](bool success) {
                 if (!success && ViewImplementation::find_view_by_id(view_id).has_value())
