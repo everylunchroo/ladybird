@@ -24,6 +24,7 @@ use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::StyleValueData;
 use crate::css::style_value::{CalculatedPayload, ContentPayload, CounterDefinitionsPayload};
 use crate::css::table_group_builder::group_index;
+use libgfx_rust::Color;
 use std::ffi::c_void;
 
 pub(crate) fn resolve_calc_to_px_without_rounding(calculated: *const c_void, percentage_basis: CssPixels) -> f64 {
@@ -843,6 +844,21 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn current_color(self) -> u32 {
         self.inherited_text().color
+    }
+
+    /// The opaque accent color for a native control.
+    pub(crate) fn used_accent_color(self) -> Color {
+        use crate::css::color_resolution::PREFERRED_COLOR_SCHEME_DARK;
+        use crate::css::css_enums::keyword;
+        use crate::painting::style_queries::system_color;
+
+        let ui = self.inherited_ui();
+        let dark = ui.color_scheme == PREFERRED_COLOR_SCHEME_DARK;
+        if ui.accent_color.is_auto {
+            return system_color(keyword::ACCENTCOLOR, dark);
+        }
+        // NB: A translucent accent color must not let what is behind the control show through.
+        system_color(keyword::CANVAS, dark).blend(Color(ui.accent_color.color.resolve(self.current_color())))
     }
 
     pub(crate) fn border_top_color(self) -> u32 {

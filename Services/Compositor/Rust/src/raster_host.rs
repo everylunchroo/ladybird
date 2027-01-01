@@ -473,6 +473,7 @@ impl FfiRasterHost {
             set_canvas_2d_resources: entry_point_never_called(),
             begin_canvas_2d_painting: entry_point_never_called(),
             canvas_2d_took_up_video_frame_on_gpu: entry_point_never_called(),
+            forget_video_surface_images_of_sender: entry_point_never_called(),
             write_pixels: entry_point_never_called(),
             write_image_frame: entry_point_never_called(),
             gl_proc_address: entry_point_never_called(),
