@@ -1209,7 +1209,7 @@ pub(super) fn qualified_name_to_set(element: NodeRef, qualified_name: &ak::Utf16
 /// Appends a new attribute when the caller already knows no attribute with the same
 /// `(namespace_uri, local_name)` exists on `element` (e.g. XML parser bulk insertion).
 pub(crate) fn append_an_attribute_value(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     local_name: BorrowedString<'_>,
     value: ak::Utf16String,

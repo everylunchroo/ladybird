@@ -497,7 +497,7 @@ pub(super) fn removing_steps(
             .cpp_flags()
             .set(super::node_core::CPP_NODE_INSIDE_BLOCKING_WHEEL_EVENT_HANDLER, false);
         if old_root.is_connected() {
-            super::event_listeners::notify_connected_blocking_wheel_state_changed(main_thread, old_ancestor.document());
+            super::event_listeners::notify_connected_blocking_wheel_state_changed(tree, old_ancestor.document());
         }
     }
 

@@ -142,7 +142,6 @@ pub const CURLOPT_FOLLOWLOCATION: LongOption = LongOption(52);
 pub const CURLOPT_XFERINFODATA: c_int = 10057;
 pub const CURLOPT_CAINFO: StringOption = StringOption(10065);
 pub const CURLOPT_CONNECTTIMEOUT: LongOption = LongOption(78);
-pub const CURLOPT_FORBID_REUSE: LongOption = LongOption(75);
 pub const CURLOPT_SSL_VERIFYHOST: LongOption = LongOption(81);
 pub const CURLOPT_SSL_CIPHER_LIST: StringOption = StringOption(10083);
 pub const CURLOPT_NOSIGNAL: LongOption = LongOption(99);

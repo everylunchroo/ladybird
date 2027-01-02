@@ -6,7 +6,7 @@
 
 //! The fieldset element, https://html.spec.whatwg.org/multipage/form-elements.html#the-fieldset-element
 
-use super::form_controls::refresh_disabled_state_of_descendant_form_controls;
+use super::form_controls::{refresh_disabled_state_of_descendant_form_controls, update_fill_of_descendant_sliders};
 use super::presentational_hints::has_attribute;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::node_class::NodeClassId;
@@ -35,6 +35,7 @@ pub(crate) fn attribute_change_steps(
 ) {
     if matches!(name.local_name().units(), ak::Utf16StringUnits::Ascii(b"disabled")) {
         refresh_disabled_state_of_descendant_form_controls(main_thread, field_set);
+        update_fill_of_descendant_sliders(main_thread, field_set);
     }
 }
 
@@ -58,5 +59,6 @@ pub(crate) fn children_changed_steps(
         .is_some_and(|field_set| has_attribute(field_set, ak::fly_string_raw!("disabled")));
     if is_disabled {
         refresh_disabled_state_of_descendant_form_controls(main_thread, field_set);
+        update_fill_of_descendant_sliders(main_thread, field_set);
     }
 }

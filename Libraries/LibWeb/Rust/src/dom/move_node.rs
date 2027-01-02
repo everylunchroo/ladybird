@@ -142,12 +142,7 @@ fn ensure_move_validity_of(
 }
 
 /// What a move does before `node` leaves `old_parent`. Answers whether the subtree of `node` holds the focused area.
-fn begin_move(
-    tree: &mut TreeChange<'_, '_>,
-    node: NodeRef,
-    old_parent: NodeRef,
-    new_parent: NodeRef,
-) -> bool {
+fn begin_move(tree: &mut TreeChange<'_, '_>, node: NodeRef, old_parent: NodeRef, new_parent: NodeRef) -> bool {
     let document = node.document();
     if node.is_connected() && old_parent != new_parent {
         keyboard_scroll::dom_tree_changed(node);

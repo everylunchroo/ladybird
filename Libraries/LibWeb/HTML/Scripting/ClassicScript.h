@@ -37,6 +37,10 @@ public:
     // completion.
     bool run();
 
+    // Runs the script with rethrow errors set to false, and returns the value of its evaluation status if that is a
+    // normal completion whose value is a String.
+    Optional<Utf16String> run_for_string_result();
+
     MutedErrors muted_errors() const { return m_muted_errors; }
     // For scripts of the browser itself, whose errors the page must not see.
     void mute_errors() { m_muted_errors = MutedErrors::Yes; }

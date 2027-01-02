@@ -317,27 +317,43 @@ fn update_disabled_state_of_form_associated_custom_element(main_thread: &mut Mai
     enqueue_a_form_disabled_callback_reaction(main_thread, element, is_disabled);
 }
 
-fn refresh_disabled_state(main_thread: &mut MainThread<'_>, element: NodeRef) {
+fn refresh_disabled_state(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     update_face_disabled_state(main_thread, element);
     disabled_state_may_have_changed(main_thread, element);
-    // NB: The slider fill color is set inline in the shadow tree. We need to update it when the input's
-    //     disabled state changes, even if its computed style stays the same.
+    update_slider_fill(main_thread, element);
+}
+
+/// Updates the fill of `element`, where it is a slider. The color is set inline in the shadow tree, so it has to be
+/// updated when the disabled state changes, even if the computed style stays the same.
+fn update_slider_fill(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     if element.class_id() == NodeClassId::HTMLInputElement && input_state::type_state(element) == INPUT_TYPE_STATE_RANGE
     {
         input_shadow_tree::update_shadow_tree(main_thread, element);
     }
 }
 
-/// Has the form-associated elements among the descendants of `field_set`, a fieldset element, refresh their disabled
-/// state, which its disabled attribute and its first legend element child decide.
-pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &mut MainThread<'_>, field_set: NodeRef) {
+/// Updates the fill of the sliders among the descendants of `field_set`, a fieldset element, which takes what a change
+/// of the tree has no token for, unlike the refresh of their disabled state.
+pub(crate) fn update_fill_of_descendant_sliders(main_thread: &mut MayRunScript<'_>, field_set: NodeRef) {
     // NB: Updating a control's shadow tree does not change the fieldset's light tree.
     let mut current = field_set.next_in_subtree(field_set);
     while let Some(node) = current {
         current = node.next_in_subtree(field_set);
+        update_slider_fill(main_thread, node);
+    }
+}
+
+/// Has the form-associated elements among the descendants of `field_set`, a fieldset element, refresh their disabled
+/// state, which its disabled attribute and its first legend element child decide.
+pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &mut MainThread<'_>, field_set: NodeRef) {
+    // NB: None of the steps below changes the tree.
+    let mut current = field_set.next_in_subtree(field_set);
+    while let Some(node) = current {
+        current = node.next_in_subtree(field_set);
         if node.class_id().is_a(NodeClassId::HTMLElement) && is_form_associated_element(node) {
+            update_face_disabled_state(main_thread, node);
             record_disabled_state(main_thread, node);
-            refresh_disabled_state(main_thread, node);
+            disabled_state_may_have_changed(main_thread, node);
         }
     }
 }

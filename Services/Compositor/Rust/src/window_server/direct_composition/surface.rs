@@ -305,7 +305,10 @@ mod tests {
         let second = show(false, &device);
         assert!(Rc::ptr_eq(&first.composition_texture, &second.composition_texture));
         // The first visual may show pixels that are not opaque.
-        assert_eq!(first.composition_texture.alpha_mode.get(), DXGI_ALPHA_MODE_PREMULTIPLIED);
+        assert_eq!(
+            first.composition_texture.alpha_mode.get(),
+            DXGI_ALPHA_MODE_PREMULTIPLIED
+        );
         drop(first);
         assert_eq!(second.composition_texture.alpha_mode.get(), DXGI_ALPHA_MODE_IGNORE);
         let elsewhere = show(true, &other_device);
