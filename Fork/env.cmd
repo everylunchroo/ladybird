@@ -56,4 +56,8 @@ for %%i in ("%~dp0..") do set "VCPKG_ROOT=%%~fi\Build\vcpkg-release"
 
 cd /d "%~dp0.." || exit /b 1
 %*
-exit /b %ERRORLEVEL%
+set "LADYBIRD_RESULT=%ERRORLEVEL%"
+rem cargo keeps what every older build made, 3 to 5 GB for each sync with upstream, so a build that passed deletes it.
+rem What goes wrong there is printed, and does not fail the build.
+if "%LADYBIRD_RESULT%"=="0" if /i "%~2"=="Meta\ladybird.py" if /i "%~3"=="build" py -3 Fork\prune-build.py
+exit /b %LADYBIRD_RESULT%
