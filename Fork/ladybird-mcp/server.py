@@ -29,6 +29,7 @@ import urllib.request
 
 PROTOCOL_VERSION = "2024-11-05"
 REQUEST_TIMEOUT_IN_SECONDS = 180
+CLOSE_TIMEOUT_IN_SECONDS = 10
 IDLE_LIMIT_IN_SECONDS = float(os.environ.get("LADYBIRD_MCP_IDLE_SECONDS", "600"))
 DEFAULT_TEXT_LIMIT = 20000
 SNAPSHOT_LIMIT = 300
@@ -71,19 +72,43 @@ class ToolError(Exception):
     pass
 
 
-def keep_children_from_outliving_us():
-    """On Windows, puts this process in a job that ends its children when it ends, however that happens."""
-    if os.name != "nt":
-        return
-    kernel32 = ctypes.windll.kernel32
-    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-    job = kernel32.CreateJobObjectW(None, None)
-    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE in its LimitFlags.
-    information = (ctypes.c_byte * 144)()
-    ctypes.c_uint32.from_buffer(information, 16).value = 0x2000
-    kernel32.SetInformationJobObject(ctypes.c_void_p(job), 9, information, len(information))
-    kernel32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(kernel32.GetCurrentProcess()))
+class Job:
+    """On Windows, holds a process and all that it starts. They end with the job, and so at the latest with this process."""
+
+    def __init__(self, process):
+        self.handle = None
+        if os.name != "nt":
+            return
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        self.handle = ctypes.c_void_p(self.kernel32.CreateJobObjectW(None, None))
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE in its LimitFlags.
+        information = (ctypes.c_byte * 144)()
+        ctypes.c_uint32.from_buffer(information, 16).value = 0x2000
+        if not (
+            self.kernel32.SetInformationJobObject(self.handle, 9, information, len(information))
+            and self.kernel32.AssignProcessToJobObject(self.handle, ctypes.c_void_p(int(process._handle)))
+        ):
+            process.kill()
+            error = ctypes.WinError(ctypes.get_last_error())
+            raise ToolError(f"The WebDriver server could not be put in a job: {error}")
+
+    def is_empty(self):
+        # ActiveProcesses of JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+        information = (ctypes.c_byte * 48)()
+        self.kernel32.QueryInformationJobObject(self.handle, 1, information, len(information), None)
+        return ctypes.c_uint32.from_buffer(information, 40).value == 0
+
+    def end(self, patience):
+        """Ends what is left in the job after so many seconds."""
+        if self.handle is None:
+            return
+        deadline = time.monotonic() + patience
+        while not self.is_empty() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.kernel32.TerminateJobObject(self.handle, 1)
+        self.kernel32.CloseHandle(self.handle)
+        self.handle = None
 
 
 class Browser:
@@ -91,6 +116,7 @@ class Browser:
 
     def __init__(self):
         self.driver = None
+        self.job = None
         self.port = None
         self.session = None
         self.tabs = {}
@@ -111,6 +137,7 @@ class Browser:
         if os.environ.get("LADYBIRD_MCP_WINDOW") != "1":
             command.append("--headless")
         self.driver = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.job = Job(self.driver)
         listening = self.driver.stdout.readline().decode().strip()
         if not listening.startswith("Listening on "):
             raise ToolError(f"The WebDriver server did not start: {listening!r}")
@@ -120,14 +147,19 @@ class Browser:
     def stop(self):
         if self.driver is None:
             return
+        patience = 0
         try:
             # request() restarts a browser that has ended, so it must not be asked to end one.
             if self.session and self.driver.poll() is None:
                 self.request("DELETE", "")
+                patience = CLOSE_TIMEOUT_IN_SECONDS
         except ToolError:
             pass
         self.driver.kill()
-        self.driver, self.session, self.tabs = None, None, {}
+        # A browser whose driver has ended is still open, and only the job can end it.
+        if self.job:
+            self.job.end(patience)
+        self.driver, self.job, self.session, self.tabs = None, None, None, {}
 
     def replace_if_idle(self):
         """Another browser on this profile may have renewed a sign-in since this one read the cookies."""
@@ -429,7 +461,6 @@ def answer(message):
 
 
 def main():
-    keep_children_from_outliving_us()
     atexit.register(BROWSER.stop)
     for line in sys.stdin.buffer:
         if not line.strip():

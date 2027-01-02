@@ -23,6 +23,7 @@ PAGE = b"""<!doctype html><title>Test page</title>
 <a href="/second">Second page</a><p id="out">nothing yet</p>
 <script>addEventListener('keydown', event => { if (event.key === 'Escape') out.textContent = 'escaped'; });</script>"""
 ANSWER_TIMEOUT_IN_SECONDS = 240
+EXIT_TIMEOUT_IN_SECONDS = 10
 
 
 class Pages(http.server.BaseHTTPRequestHandler):
@@ -137,6 +138,25 @@ def run_refresh_sign_ins(start, site):
         assert "renewed=yes" in stale.text("eval_page", code="return document.cookie"), "the sign-in was not seen"
 
 
+def browser_processes():
+    """The processes that run from the folder of the browser, by their ids."""
+    command = "Get-CimInstance Win32_Process | % { '{0}|{1}' -f $_.ProcessId, $_.ExecutablePath }"
+    listing = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True, check=True
+    ).stdout
+    folder = os.path.normcase(pathlib.Path(sys.argv[1]).resolve())
+    processes = (line.partition("|") for line in listing.splitlines())
+    return {pid: path for pid, _, path in processes if os.path.normcase(path).startswith(folder + os.sep)}
+
+
+def check_nothing_left(before):
+    """A browser that stays open keeps its files locked, and the next build cannot write them."""
+    deadline = time.monotonic() + EXIT_TIMEOUT_IN_SECONDS
+    while left := {pid: path for pid, path in browser_processes().items() if pid not in before}:
+        assert time.monotonic() < deadline, f"these processes are left: {left}"
+        time.sleep(0.5)
+
+
 def run_browser_death():
     """A browser that has ended is replaced, instead of taking the server down."""
     browser = server.Browser()
@@ -177,12 +197,14 @@ def main():
                 watchdog.cancel()
                 client.close()
 
+        before = browser_processes()
         with start() as client:
             run(client, site, upload)
         run_shared_sign_in(start, site)
         run_refresh_sign_ins(start, site)
         os.environ.update(environment)
         run_browser_death()
+        check_nothing_left(before)
     print("ladybird-mcp test passed")
 
 
