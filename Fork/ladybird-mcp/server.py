@@ -5,7 +5,8 @@ It starts Ladybird's own WebDriver server (ladybird-driver) the first time a too
 That browser runs beside the one the user has open, with the same profile: the same sign-ins, bookmarks and extensions.
 It has no window unless LADYBIRD_MCP_WINDOW=1. It cannot see the tabs of the user's own window.
 A browser reads the profile's cookies only when it starts, so one left idle for 10 minutes is replaced by a fresh one on
-the next call, and its tabs are gone. If a site looks signed out here, that says nothing about the user's own window.
+the next call, and its tabs are gone. If a site looks signed out here, or the user has just signed in to it in their own
+window, call refresh_sign_ins before asking them to sign in.
 
 Environment:
     LADYBIRD_MCP_BIN           folder with ladybird-driver.exe (default: ..\\bin of an installed copy, then the build)
@@ -130,7 +131,8 @@ class Browser:
 
     def replace_if_idle(self):
         """Another browser on this profile may have renewed a sign-in since this one read the cookies."""
-        # shortcut: a browser that is never idle keeps its old cookies; upgrade when CookieJar re-reads the database.
+        # shortcut: a browser that is never idle keeps its old cookies until refresh_sign_ins; upgrade when CookieJar
+        # re-reads the database.
         if self.driver is not None and time.monotonic() - self.last_used > IDLE_LIMIT_IN_SECONDS:
             self.stop()
 
@@ -236,6 +238,24 @@ def close_tabs(arguments):
     return f"open tabs: {sorted(remaining)}"
 
 
+def refresh_sign_ins(arguments):
+    current = BROWSER.request("GET", "/window") if BROWSER.tab_ids() else None
+    addresses = []
+    for handle in sorted(BROWSER.tabs.values(), key=lambda handle: handle == current):
+        BROWSER.request("POST", "/window", {"handle": handle})
+        addresses.append(BROWSER.request("GET", "/url"))
+    BROWSER.stop()
+    failed = []
+    for address in addresses:
+        if address == "about:blank":
+            continue
+        try:
+            open_tab({"url": address})
+        except ToolError as error:
+            failed.append(f"could not reopen {address}: {error}")
+    return "\n".join([list_tabs({}), *failed])
+
+
 def page_text(arguments):
     BROWSER.use_tab(arguments.get("tab"))
     text = BROWSER.script(TEXT_SCRIPT, arguments.get("selector")) or ""
@@ -327,6 +347,12 @@ TOOLS = {
         {"url": TEXT, "action": {"type": "string", "enum": list(NAVIGATION)}, "id": TAB["tab"]},
     ),
     "close_tabs": tool(close_tabs, "Close tabs.", {"ids": {"type": "array", "items": {"type": "integer"}}}, ["ids"]),
+    "refresh_sign_ins": tool(
+        refresh_sign_ins,
+        "Restart the agent's browser so that it has the sign-ins of the user's own window, and reopen its tabs. Use it "
+        "when a site the user is signed in to looks signed out here. Tabs get new ids, and forms and uploads in "
+        "progress are lost, also those of other agents that share this browser.",
+    ),
     "page_text": tool(
         page_text,
         "Read the visible text of a page or of one element.",

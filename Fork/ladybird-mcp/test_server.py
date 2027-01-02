@@ -123,6 +123,20 @@ def run_shared_sign_in(start, site):
         assert f"tab {old_tab}:" not in opened, "a tab number was used again after the restart"
 
 
+def run_refresh_sign_ins(start, site):
+    """A browser in constant use sees a sign-in made elsewhere when asked to, and keeps its pages."""
+    with start() as stale, start() as other:
+        stale.text("open_tab", url=site)
+        stale.text("open_tab", url=site + "second")
+        other.text("open_tab", url=site)
+        other.text("eval_page", code="document.cookie = 'renewed=yes; max-age=86400'")
+        other.close()
+        assert "renewed" not in stale.text("eval_page", code="return document.cookie")
+        tabs = stale.text("refresh_sign_ins")
+        assert "Test page" in tabs and "(active): Second" in tabs, tabs
+        assert "renewed=yes" in stale.text("eval_page", code="return document.cookie"), "the sign-in was not seen"
+
+
 def run_browser_death():
     """A browser that has ended is replaced, instead of taking the server down."""
     browser = server.Browser()
@@ -166,6 +180,7 @@ def main():
         with start() as client:
             run(client, site, upload)
         run_shared_sign_in(start, site)
+        run_refresh_sign_ins(start, site)
         os.environ.update(environment)
         run_browser_death()
     print("ladybird-mcp test passed")
